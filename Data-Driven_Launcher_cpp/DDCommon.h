@@ -326,6 +326,57 @@ inline std::wstring ExpandEnvVars(const std::wstring& text) {
     return out;
 }
 
+// ---------------------------------------------------------------------------
+// %HOST% placeholder in "args" (DDLaunch+ 2.8.0, F9)
+//
+// If an action's args contain %HOST% (any upper/lower case), the host is put
+// there -- at every occurrence -- instead of being appended to the end:
+//     "args": " -accepteula \\\\%HOST% -s CMD.EXE"   (JSON for: -accepteula \\%HOST% -s CMD.EXE)
+//     host  : "MyPC.corp"
+//     runs  : PsExec64.exe -accepteula \\MyPC.corp -s CMD.EXE
+// The placeholder takes precedence over an environment variable named HOST.
+// ---------------------------------------------------------------------------
+inline const wchar_t kHostPlaceholder[] = L"%HOST%";
+inline const size_t  kHostPlaceholderLen = 6;
+
+// Position of the next %HOST% (ignoring case) at or after `from`, or npos.
+inline size_t FindHostPlaceholder(const std::wstring& text, size_t from = 0) {
+    for (size_t i = from; i + kHostPlaceholderLen <= text.size(); ++i) {
+        if (text[i] == L'%' &&
+            CompareStringOrdinal(text.c_str() + i, static_cast<int>(kHostPlaceholderLen),
+                                 kHostPlaceholder, static_cast<int>(kHostPlaceholderLen), TRUE) == CSTR_EQUAL) {
+            return i;
+        }
+    }
+    return std::wstring::npos;
+}
+
+inline bool HasHostPlaceholder(const std::wstring& text) {
+    return FindHostPlaceholder(text) != std::wstring::npos;
+}
+
+// args with every %HOST% replaced by `host`. The text around the placeholders
+// has its environment variables expanded piece by piece, so %HOST% is never
+// mistaken for an environment variable. A placeholder that stands alone as
+// one argument (spaces or the start/end of args on both sides) gets the
+// usual quoting if the host contains spaces or quotes; one that is part of a
+// larger argument (\\%HOST%, "%HOST%", /v:%HOST%) gets the host exactly as it
+// is, so the quoting written around it in args is kept.
+inline std::wstring SubstituteHostPlaceholder(const std::wstring& args, const std::wstring& host) {
+    auto isSpace = [](wchar_t c) { return c == L' ' || c == L'\t'; };
+    std::wstring out;
+    size_t pos = 0;
+    for (size_t at; (at = FindHostPlaceholder(args, pos)) != std::wstring::npos; ) {
+        out += ExpandEnvVars(args.substr(pos, at - pos));
+        const size_t end = at + kHostPlaceholderLen;
+        const bool alone = (at == 0 || isSpace(args[at - 1])) && (end == args.size() || isSpace(args[end]));
+        out += alone ? QuoteArgIfNeeded(host) : host;
+        pos = end;
+    }
+    out += ExpandEnvVars(args.substr(pos));
+    return out;
+}
+
 // What DDLaunch+ passes to ShellExecuteExW for an action and a host.
 struct LaunchSpec {
     std::wstring file;    // program path, or the URL to open
@@ -339,10 +390,12 @@ struct LaunchSpec {
 //   - The host is trimmed (#5): " dc1" would otherwise be quoted as " dc1".
 //   - URL command: host appended to the prefix, or used as-is if it is
 //     already a full URL; unsafe characters are percent-encoded.
-//   - Program command: args + host (quoted if needed). If args end with a URL
-//     prefix (InPrivate's "... https://", SFTP's " sftp://", SHELL's
-//     " Shell:") and the host is already a full URL, that prefix is dropped so
-//     the result isn't "https://https://..." (#10).
+//   - Program command whose args contain %HOST%: the host replaces every
+//     %HOST% and is not appended (F9, see SubstituteHostPlaceholder).
+//   - Other program commands: args + host (quoted if needed). If args end
+//     with a URL prefix (InPrivate's "... https://", SFTP's " sftp://",
+//     SHELL's " Shell:") and the host is already a full URL, that prefix is
+//     dropped so the result isn't "https://https://..." (#10).
 inline LaunchSpec BuildLaunch(const std::wstring& command, const std::wstring& args,
                               const std::wstring& host) {
     LaunchSpec spec;
@@ -352,6 +405,12 @@ inline LaunchSpec BuildLaunch(const std::wstring& command, const std::wstring& a
     if (StartsWithUrlScheme(cmd)) {
         spec.isUrl = true;
         spec.file  = EncodeUrlUnsafeChars(HostIsFullUrl(h, cmd) ? h : cmd + h);
+        return spec;
+    }
+
+    spec.file = cmd;
+    if (HasHostPlaceholder(args)) {  // F9: host goes where %HOST% is
+        spec.params = SubstituteHostPlaceholder(args, h);
         return spec;
     }
 
@@ -365,7 +424,6 @@ inline LaunchSpec BuildLaunch(const std::wstring& command, const std::wstring& a
             a.erase(a.size() - tail.size());
         }
     }
-    spec.file   = cmd;
     spec.params = a + QuoteArgIfNeeded(h);
     return spec;
 }

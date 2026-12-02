@@ -1,7 +1,21 @@
-// Data-Driven Launcher+ version 2.7.1
+// Data-Driven Launcher+ version 2.8.0
 // C++ (Win32 API)
 // Author: Glenn Madine
-// Release_Date: 11/26/2026
+// Release_Date: 12/01/2026
+// Changes in 2.8.0:
+//   - F9: %HOST% placeholder in an action's "args". If args contain %HOST%
+//         (any upper/lower case), the host is put there -- at every
+//         occurrence -- instead of being appended to the end:
+//             "args": " -accepteula \\\\%HOST% -s CMD.EXE"
+//             host "MyPC.corp"  ->  PsExec64.exe -accepteula \\MyPC.corp -s CMD.EXE
+//         A %HOST% that stands alone as one argument is quoted if the host
+//         contains spaces; one inside a larger argument (\\%HOST%,
+//         "%HOST%", /v:%HOST%) gets the host exactly as it is. Environment
+//         variables in the rest of args are still expanded, and %HOST%
+//         takes precedence over an environment variable named HOST. Args
+//         without %HOST% work exactly as before. The rule is in
+//         SubstituteHostPlaceholder() / BuildLaunch() in DDCommon.h, so the
+//         Editor's "Launches:" preview shows the same result.
 // Changes in 2.7.1:
 //   - R15: Code shared with the DDLaunch+ Editor (text, file, URL/quoting,
 //          launch and DPI helpers) moved to DDCommon.h, so the Editor's

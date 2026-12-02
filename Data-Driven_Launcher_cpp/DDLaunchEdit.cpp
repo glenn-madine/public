@@ -1,7 +1,11 @@
-// DDLaunch+ Editor version 1.0.2
+// DDLaunch+ Editor version 1.0.3
 // C++ (Win32 API)
 // Author: Glenn Madine
-// Release_Date: 11/26/2026
+// Release_Date: 12/01/2026
+// Changes in 1.0.3:
+//   - Supports DDLaunch+ 2.8.0's %HOST% placeholder in "args": the
+//     "Launches:" line shows the host where %HOST% is (it uses the shared
+//     BuildLaunch() in DDCommon.h), and the Arguments box's hint mentions it.
 // Changes in 1.0.2:
 //   - Code shared with DDLaunch+ (text, file, URL/quoting, launch and DPI
 //     helpers) is now in DDCommon.h. The "Launches:" line is built by the
@@ -1555,7 +1559,7 @@ static void CreateControls() {
     g_aCmd = MakeEdit(IDC_A_CMD, L"program path, or a URL prefix such as https://", ag);
     g_aBrowse = MakeButton(L"Browse...", IDC_A_BROWSE, ag);
     g_aLblArgs = MakeLabel(L"Arguments:", IDC_A_LBL_ARGS, ag);
-    g_aArgs = MakeEdit(IDC_A_ARGS, L"text placed directly before the host, e.g. \" /v:\" (not used for URLs)", ag);
+    g_aArgs = MakeEdit(IDC_A_ARGS, L"text placed before the host, e.g. \" /v:\"; or put %HOST% where the host goes (not used for URLs)", ag);
     g_aLblTest = MakeLabel(L"Test host:", IDC_A_LBL_TEST, ag);
     g_aTest = MakeEdit(IDC_A_TEST, L"sample host for the line below", ag);
     g_aLblRuns = MakeLabel(L"Launches:", IDC_A_LBL_RUNS, ag);

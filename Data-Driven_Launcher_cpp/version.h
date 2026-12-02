@@ -16,15 +16,15 @@
 #define DDLAUNCH_AUTHOR             "Glenn Madine"
 
 // DDLaunch+ (DDLaunch.exe)
-#define DDLAUNCH_VERSION_RC         2,7,1,0
-#define DDLAUNCH_VERSION_STR        "2.7.1.0"
-#define DDLAUNCH_VERSION_SHORT      "2.7.1"
-#define DDLAUNCH_RELEASE_DATE       "11/26/2026"
+#define DDLAUNCH_VERSION_RC         2,8,0,0
+#define DDLAUNCH_VERSION_STR        "2.8.0.0"
+#define DDLAUNCH_VERSION_SHORT      "2.8.0"
+#define DDLAUNCH_RELEASE_DATE       "12/01/2026"
 
 // DDLaunch+ Editor (DDLaunchEdit.exe)
-#define DDLAUNCHEDIT_VERSION_RC     1,0,2,0
-#define DDLAUNCHEDIT_VERSION_STR    "1.0.2.0"
-#define DDLAUNCHEDIT_VERSION_SHORT  "1.0.2"
-#define DDLAUNCHEDIT_RELEASE_DATE   "11/26/2026"
+#define DDLAUNCHEDIT_VERSION_RC     1,0,3,0
+#define DDLAUNCHEDIT_VERSION_STR    "1.0.3.0"
+#define DDLAUNCHEDIT_VERSION_SHORT  "1.0.3"
+#define DDLAUNCHEDIT_RELEASE_DATE   "12/01/2026"
 
 #endif  // DDLAUNCH_VERSION_H

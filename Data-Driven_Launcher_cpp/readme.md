@@ -1,13 +1,13 @@
 # DDLaunch+ Data-Driven Launcher
 
-**DDLaunch+ v2.7.1 and DDLaunch+ Editor v1.0.2**
+**DDLaunch+ v2.8.0 and DDLaunch+ Editor v1.0.3**
 
-Author: Glenn Madine · Release date: 11/26/2026 · Platform: Windows 7 to Windows 11 (x64), Win32 C++
+Author: Glenn Madine · Release date: 12/01/2026 · Platform: Windows 7 to Windows 11 (x64), Win32 C++
 
 ## Contents
 
 1. Overview
-2. What's new in 2.7.1 / Editor 1.0.2
+2. What's new in 2.8.0 / Editor 1.0.3
 3. Installing
 4. The data folder
 5. actionDefinitions.json: actions
@@ -51,31 +51,29 @@ Main features:
 - Window size, position, Host history, group tree width and selected group are remembered.
 - Single instance: starting it again brings the running window to the front.
 
-## 2. What's new in 2.7.1 / Editor 1.0.2
+## 2. What's new in 2.8.0 / Editor 1.0.3
 
-DDLaunch+ 2.7.1:
+**%HOST% placeholder in "args".** An action's args can now say where the host goes, instead of the host always being added to the end. Put `%HOST%` in args, and DDLaunch+ replaces it with the connection's host:
 
-- Environment variables (`%OneDrive%`, `%USERPROFILE%` ...) in a host, command or arguments are expanded before launching.
-- An action without `"args"` (or `"command"`, `"action"`) no longer makes the whole actionDefinitions.json fail. Entries that aren't objects, or whose values aren't text, are skipped and listed once in a warning.
-- connections.json whose top level is neither an array nor an object is reported as an error (the previous list is kept). Entries that aren't objects are listed in a warning instead of disappearing silently.
-- Hosts are trimmed before launching, so a stray space no longer breaks a launch.
-- A full URL typed as the host of an InPrivate, SFTP or SHELL-style action is no longer doubled (`https://https://...`).
-- Clicking a sorted column a third time returns the list to file order.
-- The selected connection is remembered while you browse groups.
-- The splitter between the tree and the list only drags from beside the list; keyboard focus is never left on a hidden tree.
-- Less flicker when resizing; settings.json is read once at startup; paths longer than 260 characters work.
-- The About box shows "·" correctly; the icon is sharp at every size from 16 to 256 pixels.
+```json
+{
+    "action": "PSEXE",
+    "args": " -accepteula \\\\%HOST% -s CMD.EXE",
+    "command": "C:\\it\\PsExec64.exe"
+}
+```
 
-Editor 1.0.2:
+With the host `MyPC.corp`, this runs:
 
-- The "Launches:" preview is built by exactly the same code DDLaunch+ launches with, so it always matches.
-- Groups that differ only in upper/lower case are saved as one group.
-- In a grouped file, Move Up / Move Down move an entry within its group.
-- A failed save no longer reorders the list.
-- The "update connections?" question after renaming an action no longer appears on top of another message box.
-- Browse... accepts long paths.
+```
+C:\it\PsExec64.exe -accepteula \\MyPC.corp -s CMD.EXE
+```
 
-Source code: the code both programs share is now in **DDCommon.h**, and all version numbers are in **version.h**. See section 13.
+- `%HOST%` can appear more than once, in any upper/lower case.
+- Actions without `%HOST%` work exactly as before.
+- The Editor's "Launches:" line shows the result, and the Arguments box's hint mentions the placeholder.
+
+Section 7 has the details. The changes in 2.7.1 / Editor 1.0.2 are listed in section 14.
 
 ## 3. Installing
 
@@ -128,7 +126,7 @@ The file is a JSON array. Each entry is one action:
 |---|---|
 | action | The name connections refer to in their "type". Matched ignoring upper/lower case: "RDP", "rdp" and "Rdp" are the same action. |
 | command | Either the full path of a program to run, or a URL prefix such as `https://`, `ftp://`, `ms-settings:` that the host is appended to. |
-| args | Text placed directly before the host on the program's command line. Include the leading space. Not used for URL prefixes. |
+| args | Text placed directly before the host on the program's command line (include the leading space), or, if it contains `%HOST%`, the whole command line with `%HOST%` where the host goes. Not used for URL prefixes. |
 
 Rules:
 
@@ -137,6 +135,7 @@ Rules:
 - An entry that isn't an object `{ ... }`, or that has a value that isn't text (a number, true/false, a list), is skipped and listed in a warning. The other actions still load.
 - If two actions have the same name (ignoring case), only the first is used and a warning lists the duplicates.
 - Environment variables are allowed: `"command": "%ProgramFiles%\\PuTTY\\putty.exe"`.
+- `%HOST%` in args marks where the host goes (section 7). It is not an environment variable: it always means the connection's host.
 - The first action in the file is the default choice in the quick-launch Action dropdown.
 
 Example actions (the ones in the sample file):
@@ -155,6 +154,7 @@ Example actions (the ones in the sample file):
 | CMD | C:\Windows\System32\CMD.exe | ` /k ` | A command prompt that runs the host as a command and stays open |
 | PowerShell | ...\powershell.exe | ` -NoExit -command ` | PowerShell running the host as a command, staying open |
 | InPrivate | ...\Edge\Application\msedge.exe | ` --inprivate --new-window --no-first-run https://` | The host in a new private Edge window |
+| PSEXE | C:\it\PsExec64.exe | ` -accepteula \\%HOST% -s CMD.EXE` | A remote SYSTEM command prompt on the host (the host goes where %HOST% is) |
 
 ## 6. connections.json: connections
 
@@ -211,12 +211,13 @@ Rules:
 
 DDLaunch+ and the Editor's "Launches:" preview use the same rules (the BuildLaunch function in DDCommon.h):
 
-1. **Environment variables** in the host, command and args are replaced by their values, for example `%OneDrive%` becomes `C:\Users\glenn\OneDrive`. Names that aren't defined are left as they are, so `%20` in a URL is not changed.
+1. **Environment variables** in the host, command and args are replaced by their values, for example `%OneDrive%` becomes `C:\Users\glenn\OneDrive`. Names that aren't defined are left as they are, so `%20` in a URL is not changed. `%HOST%` in args is not an environment variable (step 4).
 2. **The host is trimmed** of leading and trailing spaces.
 3. **URL actions.** If the command starts with a URL scheme (two or more letters followed by a colon, such as `https:` or `ms-settings:`), the host is added to it and the result is opened with the program Windows has registered for that scheme. If the host is already a complete URL (for example `https://server/page`, or `mailto:a@b` for a `mailto:` action), it is used as it is. Spaces, control characters, double quotes, backticks and the characters < > ^ { | } are percent-encoded. `host:port` works as expected: `pihole:8080` with `https://` opens `https://pihole:8080`.
-4. **Program actions.** Otherwise the command is run as a program with `args` followed by the host as its parameters.
-   - A host containing spaces, tabs or quotes is put in quotes (Windows command-line rules), so it arrives as one argument: `/v:"Lab PC 7"`.
-   - If the args end with a URL prefix (`... https://`, ` sftp://`, ` Shell:`) and the host already starts with a scheme, the prefix is dropped, so `https://vdi.somesite.com` with the InPrivate action is not doubled.
+4. **Program actions.** Otherwise the command is run as a program.
+   - **Args containing %HOST%**: the host replaces every `%HOST%` (any upper/lower case) and is not added to the end. A `%HOST%` that is a whole argument on its own (spaces on both sides) is put in quotes if the host contains spaces; a `%HOST%` inside a larger argument, such as `\\%HOST%`, `/v:%HOST%` or `"%HOST%"`, gets the host exactly as it is, so quotes you write around it are kept. An environment variable named HOST is not used.
+   - **Args without %HOST%**: the parameters are `args` followed by the host. A host containing spaces, tabs or quotes is put in quotes (Windows command-line rules), so it arrives as one argument: `/v:"Lab PC 7"`.
+   - If the args (without %HOST%) end with a URL prefix (`... https://`, ` sftp://`, ` Shell:`) and the host already starts with a scheme, the prefix is dropped, so `https://vdi.somesite.com` with the InPrivate action is not doubled.
 5. The command is started with the Windows shell "open" verb. If Windows can't start it, DDLaunch+ shows the command, parameters and Windows error. Cancelling a UAC prompt is not treated as an error.
 
 Examples with the sample files:
@@ -233,6 +234,9 @@ Examples with the sample files:
 | PowerShell: dir | powershell.exe -NoExit -command dir |
 | InPrivate: vdi.somesite.com | msedge.exe --inprivate --new-window --no-first-run https://vdi.somesite.com |
 | InPrivate: https://vdi.somesite.com | the same (the prefix isn't doubled) |
+| PSEXE: MyPC.corp | PsExec64.exe -accepteula \\MyPC.corp -s CMD.EXE |
+| args ` -target %HOST% -x`, host: Lab PC 7 | ... -target "Lab PC 7" -x |
+| args ` "\\%HOST%\c$"`, host: Lab PC 7 | ... "\\Lab PC 7\c$" |
 
 **Note:** CMD and PowerShell actions run the host as a command. Characters such as `&`, `|` and `;` are interpreted by the shell, exactly as if you typed them. Only put commands you trust in connections.json.
 
@@ -240,7 +244,7 @@ Examples with the sample files:
 
 ### The main window
 
-The title bar reads "DDLaunch+ v2.7.1 - double-click a row or press Enter to launch".
+The title bar reads "DDLaunch+ v2.8.0 - double-click a row or press Enter to launch".
 
 - **Group tree** (left, only for a file of named groups): "All connections (N)" and each group with its number of entries. Selecting a group shows only its entries. Drag the bar between the tree and the list to change the tree's width.
 - **List**: columns Resource (host, drive or shell item), Type and Description. Double-click a row, or select it and press Enter, to launch it.
@@ -325,7 +329,7 @@ Add starts a new entry below the selected one with the same type and group (or t
 - **List**: Action, Command, Arguments (shown in quotes so leading spaces are visible), Used by (how many connections use it) and Check.
 - **Action**: the name. If you rename an action that connections use, the Editor asks whether to change those connections too. The question appears when you move to another field, or when you save, add or close.
 - **Command**: a program path (Browse... to pick one) or a URL prefix.
-- **Arguments**: text placed before the host.
+- **Arguments**: text placed before the host, or a command line with `%HOST%` where the host goes.
 - **Test host**: a sample host for the Launches line (remembered between sessions).
 
 Duplicate adds a copy named "<name>_copy". Deleting an action that connections use warns that they will show "Unknown type".
@@ -503,7 +507,7 @@ Header-only code used by both programs, so they behave identically:
 |---|---|
 | Text | Utf8ToWide, WideToUtf8, ExceptionText, CompareIgnoreCase / EqualsIgnoreCase / LessIgnoreCase (locale-independent CompareStringOrdinal), Trim, GetWindowTextString, GetErrorText |
 | Files | ReadFileUtf8 (shared read, so files open in an editor can be read), FileExists, DirectoryExists, GetExeDir (long paths), GetUserProfileDir, GetDataDir, FileStamp / GetFileStamp (change detection) |
-| Launch rules | StartsWithUrlScheme, UrlScheme, HostIsFullUrl, EncodeUrlUnsafeChars, QuoteArgIfNeeded, ExpandEnvVars and **BuildLaunch**, the single launch rule described in section 7 |
+| Launch rules | StartsWithUrlScheme, UrlScheme, HostIsFullUrl, EncodeUrlUnsafeChars, QuoteArgIfNeeded, ExpandEnvVars, FindHostPlaceholder / SubstituteHostPlaceholder (%HOST%) and **BuildLaunch**, the single launch rule described in section 7 |
 | DPI | Dpi::EnableDpiAwareness, ForWindow, ForMonitor, Scale, CreateUiFont, WindowSizeForClient; ClampToWorkArea |
 
 ### DDLaunch.cpp
@@ -532,6 +536,7 @@ Header-only code used by both programs, so they behave identically:
 
 | Version | Changes |
 |---|---|
+| 2.8.0 | %HOST% placeholder in an action's args: the host goes where %HOST% is instead of at the end. |
 | 2.7.1 | Environment variables expanded; tolerant actionDefinitions.json loading; warnings for skipped entries; invalid top level reported; hosts trimmed; full-URL hosts not doubled; three-state column sort; selection remembered across groups; splitter and tree-focus fixes; less flicker; settings read once; long paths; About box "·" fixed; multi-size icon; shared DDCommon.h and version.h. |
 | 2.7.0 | Group tree for files of named groups, with counts, resizable splitter, saved width and group; file order kept (ordered_json). |
 | 2.6.1 | About link and About box. |
@@ -554,6 +559,7 @@ Header-only code used by both programs, so they behave identically:
 
 | Version | Changes |
 |---|---|
+| 1.0.3 | Launches preview and Arguments hint support the %HOST% placeholder. |
 | 1.0.2 | Preview uses the shared launch rule; groups merged ignoring case; moves stay within a group; failed saves change nothing; rename question no longer overlaps other message boxes; long paths in Browse...; About box "·" fixed; shared DDCommon.h and version.h. |
 | 1.0.1 | About link and About box. |
 | 1.0.0 | First release: Connections and Actions tabs, launch preview, checks, safe saving with .bak, round-trip of extra fields and groups, external change detection, single instance. |
