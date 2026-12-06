@@ -1,0 +1,2 @@
+@echo off
+cl /nologo /std:c++17 /EHsc /O2 /GL /Gy /DNDEBUG /MT /W3 /D_CRT_SECURE_NO_WARNINGS main.cpp lexer.cpp parser.cpp interp.cpp regex.cpp /Fe:mawk.exe /link /LTCG /OPT:REF /OPT:ICF /INCREMENTAL:NO

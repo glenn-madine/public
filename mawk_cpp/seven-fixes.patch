@@ -1,0 +1,249 @@
+--- a/awk.h	2026-12-05 15:02:41.427536283 -0500
++++ b/awk.h	2026-12-05 15:02:56.649599609 -0500
+@@ -69,6 +69,7 @@
+ };
+ struct ExitStmt {
+     int code;
++    bool hasCode;  // false for a bare `exit', which keeps the status already set
+ };
+ 
+ // ------------------------------------------------------------------ values
+--- a/parser.cpp	2026-12-05 15:02:41.428639153 -0500
++++ b/parser.cpp	2026-12-05 15:02:46.893599029 -0500
+@@ -386,6 +386,12 @@
+             }
+             break;
+         }
++        // `printf("%s\n", x)' and `print(a, b)': the parentheses enclose the
++        // whole argument list, which parsePrimary() returned as one Tuple.
++        if (s->exprs.size() == 1 && s->exprs[0]->kind == ExprKind::Tuple) {
++            std::vector<ExprPtr> list = std::move(s->exprs[0]->kids);
++            s->exprs = std::move(list);
++        }
+     }
+     Tok rt = type();
+     if (rt == T_GT || rt == T_APPEND || rt == T_PIPE) {
+@@ -651,11 +657,13 @@
+     skipNL();
+     ExprPtr e(new Expr(ExprKind::Ternary));
+     e->kids.push_back(std::move(c));
+-    e->kids.push_back(parseExpr(false));
++    // Both branches inherit noGT, so in `print c ? a : b > "file"' the `>'
++    // stays a redirection instead of becoming part of the false branch.
++    e->kids.push_back(parseExpr(noGT));
+     skipNL();
+     expect(T_COLON, "':'");
+     skipNL();
+-    e->kids.push_back(parseExpr(false));
++    e->kids.push_back(parseExpr(noGT));
+     return e;
+ }
+ 
+--- a/regex.cpp	2026-12-05 15:02:41.428789320 -0500
++++ b/regex.cpp	2026-12-05 15:02:53.793599440 -0500
+@@ -622,21 +622,20 @@
+             continue;
+         }
+ 
+-        // The list is in priority order, so the first Match here is the one a
+-        // backtracking matcher would have found first; a later, longer end
+-        // replaces it, which gives leftmost-longest overall matching.
++        // The list is ordered by start position (earlier starts first) and,
++        // within one start, by priority.  So the first Match here comes from
++        // the earliest start that matches at this position.  A thread that
++        // began earlier than the current best may still be running and match
++        // later; when it does it replaces the best, because it is further left.
++        // A later end from the same start replaces it too, which gives
++        // leftmost-longest matching overall.
+         for (size_t k = 0; k < cur.size(); ++k) {
+             if (prog_[(size_t)cur[k].pc].op != RegexInst::Match) continue;
+-            // Only threads from the leftmost start may extend or replace it.
+-            if (matched && cur[k].start != bestBegin) continue;
+-            if (!matched) {
+-                matched = true;
+-                bestBegin = cur[k].start;
+-                bestCaps = cur[k].caps;
+-            } else if (pos > bestEnd) {
+-                bestCaps = cur[k].caps;
+-            }
++            if (matched && cur[k].start > bestBegin) continue;
++            matched = true;
++            bestBegin = cur[k].start;
+             bestEnd = pos;
++            bestCaps = cur[k].caps;
+             break;
+         }
+ 
+@@ -644,7 +643,9 @@
+         const unsigned char ch = (unsigned char)s[pos];
+         next.clear();
+         for (size_t k = 0; k < cur.size(); ++k) {
+-            if (matched && cur[k].start != bestBegin) continue;
++            // Threads that started after the best match can never beat it;
++            // threads that started at or before it are kept.
++            if (matched && cur[k].start > bestBegin) continue;
+             const RegexInst& in = prog_[(size_t)cur[k].pc];
+             bool ok = false;
+             switch (in.op) {
+--- a/interp.cpp	2026-12-05 15:02:41.428057592 -0500
++++ b/interp.cpp	2026-12-05 15:03:21.729601100 -0500
+@@ -651,8 +651,10 @@
+     argv->isArray = true;
+     argv->arr.clear();
+     setElem(argv->arr, "0", Value::Str("awk"));
++    // Command-line text is user input, so it is strnum like a field: ARGV[1]
++    // holding "10" compares numerically with 9.
+     for (size_t i = 0; i < operands.size(); ++i)
+-        setElem(argv->arr, std::to_string(i + 1), Value::Str(operands[i]));
++        setElem(argv->arr, std::to_string(i + 1), Value::StrNum(operands[i]));
+     setVar("ARGC", Value::Num((double)(operands.size() + 1)));
+ 
+     Cell* env = cellFor("ENVIRON");
+@@ -662,7 +664,7 @@
+     for (size_t i = 0; i < es.size(); ++i) {
+         size_t eq = es[i].find('=');
+         if (eq == std::string::npos) continue;
+-        setElem(env->arr, es[i].substr(0, eq), Value::Str(es[i].substr(eq + 1)));
++        setElem(env->arr, es[i].substr(0, eq), Value::StrNum(es[i].substr(eq + 1)));
+     }
+ }
+ 
+@@ -1392,7 +1394,7 @@
+         case StmtKind::Exit: {
+             int code = 0;
+             if (!s->exprs.empty()) code = (int)toNum(eval(s->exprs[0].get()));
+-            throw ExitStmt{code};
++            throw ExitStmt{code, !s->exprs.empty()};
+         }
+ 
+         case StmtKind::Return: {
+@@ -1735,20 +1737,19 @@
+     if (name == "substr") {
+         if (n < 2) throw AwkError{"substr: not enough arguments"};
+         std::string s = toStr(eval(args[0].get()));
+-        long long start = (long long)toNum(eval(args[1].get()));
+-        long long len = n > 2 ? (long long)toNum(eval(args[2].get())) : -1;
+-        long long total = (long long)s.size();
+-        if (start < 1) start = 1;  // gawk clamps the start without shortening
+-        if (start > total) return Value::Str("");
+-        long long endExcl;
+-        if (len < 0)
+-            endExcl = total + 1;
+-        else {
+-            endExcl = start + len;
+-            if (endExcl > total + 1) endExcl = total + 1;
+-        }
+-        if (endExcl < start) return Value::Str("");
+-        return Value::Str(s.substr((size_t)(start - 1), (size_t)(endExcl - start)));
++        // substr(s, m, n) is the characters at positions m .. m+n-1 that exist.
++        // The end is worked out from the start as given, *then* the start is
++        // clamped to 1, so substr("hello", 0, 2) is "h" as in gawk.  Doubles
++        // keep huge or negative arguments from overflowing an integer.
++        const double total = (double)s.size();
++        double start = std::trunc(toNum(eval(args[1].get())));
++        double endExcl = total + 1.0;
++        if (n > 2) endExcl = start + std::trunc(toNum(eval(args[2].get())));
++        if (std::isnan(start) || std::isnan(endExcl)) return Value::Str("");
++        if (start < 1.0) start = 1.0;
++        if (endExcl > total + 1.0) endExcl = total + 1.0;
++        if (endExcl <= start) return Value::Str("");
++        return Value::Str(s.substr((size_t)start - 1, (size_t)(endExcl - start)));
+     }
+ 
+     if (name == "index") {
+@@ -2212,7 +2213,7 @@
+         if (eq != std::string::npos && eq > 0 && isValidVarName(f.substr(0, eq))) {
+             nm = f.substr(0, eq);
+             val = f.substr(eq + 1);
+-            setVar(nm, Value::Str(val));
++            setVar(nm, Value::StrNum(val));  // strnum, like -v
+             continue;
+         }
+         std::unique_ptr<Reader> r(new Reader());
+@@ -2261,21 +2262,46 @@
+     std::string term;
+ 
+     if (rs.empty()) {  // paragraph mode: records are separated by blank lines
++        // A line break is "\n" or "\r\n", so CRLF files split into paragraphs
++        // too; like the single-character RS case, the CRs are dropped from the
++        // record (RT keeps the separator exactly as it appeared).
++        const std::string& d = r.data;
++        auto lineBreak = [&d](size_t at) -> size_t {
++            if (at < d.size() && d[at] == '\n') return 1;
++            if (at + 1 < d.size() && d[at] == '\r' && d[at + 1] == '\n') return 2;
++            return 0;
++        };
+         size_t p = r.pos;
+-        while (p < r.data.size() && r.data[p] == '\n') ++p;
+-        if (p >= r.data.size()) {
+-            r.pos = r.data.size();
++        for (size_t k; (k = lineBreak(p)) != 0;) p += k;  // leading blank lines
++        if (p >= d.size()) {
++            r.pos = d.size();
+             return false;
+         }
+-        size_t e = r.data.find("\n\n", p);
+-        size_t end = e;
+-        if (end == std::string::npos) {
+-            end = r.data.size();
+-            while (end > p && r.data[end - 1] == '\n') --end;  // trailing newlines
++        size_t end = std::string::npos;
++        for (size_t q = p; q < d.size();) {
++            size_t k = lineBreak(q);
++            if (k == 0) {
++                ++q;
++                continue;
++            }
++            if (lineBreak(q + k) != 0) {  // a line break followed by a blank line
++                end = q;
++                break;
++            }
++            q += k;
++        }
++        if (end == std::string::npos) {  // last paragraph: drop trailing line breaks
++            end = d.size();
++            while (end > p && d[end - 1] == '\n') {
++                --end;
++                if (end > p && d[end - 1] == '\r') --end;
++            }
+         }
+         size_t stop = end;
+-        while (stop < r.data.size() && r.data[stop] == '\n') ++stop;
+-        out = r.data.substr(p, end - p);
++        for (size_t k; (k = lineBreak(stop)) != 0;) stop += k;
++        out.clear();
++        for (size_t i = p; i < end; ++i)
++            if (!(d[i] == '\r' && i + 1 < end && d[i + 1] == '\n')) out.push_back(d[i]);
+         term = r.data.substr(end, stop - end);
+         r.pos = stop;
+         setVar("RT", Value::Str(term));
+@@ -2414,8 +2440,9 @@
+                 const std::vector<std::pair<std::string, std::string> >& assigns) {
+     prog_ = &prog;
+     initVars(operands);
++    // -v values are strnum: `-v n=10' must compare numerically with $1.
+     for (size_t i = 0; i < assigns.size(); ++i)
+-        setVar(assigns[i].first, Value::Str(assigns[i].second));
++        setVar(assigns[i].first, Value::StrNum(assigns[i].second));
+ 
+     int code = 0;
+     try {
+@@ -2427,7 +2454,7 @@
+             !prog.endfile.empty())
+             mainLoop();
+     } catch (ExitStmt& e) {
+-        code = e.code;
++        if (e.hasCode) code = e.code;
+     } catch (Flow& f) {  // control flow that has no meaning here
+         diag(f.misuse);
+         cleanup();
+@@ -2441,7 +2468,8 @@
+     try {
+         runActions(prog.end);
+     } catch (ExitStmt& e) {
+-        code = e.code;
++        // A bare `exit' in END keeps the status an earlier `exit n' set.
++        if (e.hasCode) code = e.code;
+     } catch (AwkError& e) {
+         diag(e.msg);
+         cleanup();

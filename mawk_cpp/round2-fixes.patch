@@ -1,0 +1,3637 @@
+--- a/awk.h	2026-12-05 16:23:36.806013103 -0500
++++ b/awk.h	2026-12-05 16:24:36.146440918 -0500
+@@ -29,13 +29,14 @@
+ #include <cstdlib>
+ #include <cstring>
+ #include <ctime>
+-#include <fstream>
++#include <exception>
+ #include <functional>
+ #include <map>
+ #include <memory>
+ #include <random>
+ #include "regex.h"
+ #include <set>
++#include <stdexcept>
+ #include <string>
+ #include <utility>
+ #include <vector>
+@@ -48,29 +49,35 @@
+     std::string msg;
+ };
+ 
+-// Control-flow signal.  `misuse' is the diagnostic used when the signal
+-// escapes to the top level, where it has no meaning.
++// `next', `nextfile' and `exit' normally travel as a status code returned by
++// Interp::exec().  Only when one of them happens inside a user function --
++// where the function call sits in the middle of an expression -- is it thrown
++// as one of these to get back out to the rule that is running.  `misuse' is
++// the diagnostic used when the signal escapes to the top level.
+ struct Flow {
+     const char* misuse;
+     explicit Flow(const char* m) : misuse(m) {}
+ };
+ 
+ struct NextStmt : Flow {
+-    NextStmt() : Flow("'next' in BEGIN") {}
++    NextStmt() : Flow("'next' used in BEGIN or END") {}
+ };
+ struct NextFileStmt : Flow {
+-    NextFileStmt() : Flow("'nextfile' in BEGIN") {}
+-};
+-struct BreakStmt : Flow {
+-    BreakStmt() : Flow("'break' outside a loop") {}
+-};
+-struct ContinueStmt : Flow {
+-    ContinueStmt() : Flow("'continue' outside a loop") {}
+-};
+-struct ExitStmt {
+-    int code;
+-    bool hasCode;  // false for a bare `exit', which keeps the status already set
++    NextFileStmt() : Flow("'nextfile' used in BEGIN or END") {}
+ };
++struct ExitStmt {};  // the status itself is in Interp::exitCode_
++
++// Statement outcome: how control leaves a statement.
++enum class Ctl { Normal, Break, Continue, Next, NextFile, Return, Exit };
++
++// ------------------------------------------------------------------ stack
++// The interpreter runs on a thread with a large stack (see main.cpp).  Deep
++// recursion -- user functions, deeply nested expressions -- is checked
++// against that budget so it ends in an error message instead of a crash.
++// stackInit() is called once, near the base of the thread that runs the
++// program; a budget of 0 disables the check.
++void stackInit(size_t budgetBytes);
++void stackCheck();
+ 
+ // ------------------------------------------------------------------ values
+ // An awk value is a scalar that may have a string form, a numeric form, or
+@@ -109,11 +116,6 @@
+     static Value Uninit() { return Value(); }
+ };
+ 
+-struct ReturnStmt : Flow {
+-    Value v;
+-    ReturnStmt() : Flow("'return' outside a function") {}
+-};
+-
+ // One FIELDWIDTHS designator: skip this many characters, then take `len' of
+ // them (-1 means everything left in the record).
+ struct FieldWidth {
+@@ -123,7 +125,10 @@
+ 
+ // A variable slot: either a scalar or an associative array (never both).
+ // Elements are cells too, so an array can hold arrays to any depth and the
+-// sub-array reached through a[i] is that very cell, not a copy of it.
++// sub-array reached through a[i] is that very cell, not a copy of it.  Cells
++// are always held by shared_ptr, so code that is working on one (a function
++// parameter, a for-in loop, a builtin) keeps it alive even if the program
++// deletes the array that contained it.
+ struct Cell {
+     Value val;
+     bool isArray = false;
+@@ -131,6 +136,7 @@
+     bool fresh = true;      // never read or assigned: typeof() says "untyped"
+     std::map<std::string, std::shared_ptr<Cell> > arr;
+ };
++using CellPtr = std::shared_ptr<Cell>;
+ 
+ // ------------------------------------------------------------------ tokens
+ enum Tok {
+@@ -218,6 +224,11 @@
+ 
+ bool isBuiltinName(const std::string& s);
+ 
++// Decodes awk escape sequences (\n, \t, \\, \", \/, octal, \x hex) the way a
++// string literal does.  Also used for -v and command-line assignments, which
++// awk processes for escapes too.
++std::string decodeEscapes(const std::string& raw);
++
+ class Lexer {
+ public:
+     struct Mark {
+@@ -283,6 +294,15 @@
+     int getlineKind = 0;  // 0 main input, 1 "< file", 2 "cmd |"
+     ExprPtr arrBase;      // In: the array (a Var or an Index chain) being tested
+ 
++    // Var only.  `slot' is the parameter index when the name is a parameter
++    // of the function this expression belongs to, else -1 (a global).
++    // `special' marks the globals whose reads or writes have side effects
++    // (NF, FS, FPAT, FIELDWIDTHS) and so go through getVar()/setVar().
++    // `global' caches the global's cell after the first use.
++    int slot = -1;
++    bool special = false;
++    CellPtr global;
++
+     explicit Expr(ExprKind k) : kind(k) {}
+ };
+ 
+@@ -316,7 +336,7 @@
+ struct Stmt {
+     StmtKind kind;
+     std::vector<StmtPtr> kids;
+-    std::vector<ExprPtr> exprs;
++    std::vector<ExprPtr> exprs;  // ForIn: exprs[0] is the loop variable
+     ExprPtr target;   // print/printf redirection destination
+     std::string name;   // for-in variable, delete-whole-array name
+     ExprPtr arrExpr;    // for-in array / delete target (a Var or Index chain)
+@@ -349,10 +369,26 @@
+ 
+ Program parseProgram(const std::string& source);
+ 
++// ------------------------------------------------------------------ platform
++// File names, commands and the environment are UTF-8 strings everywhere in
++// the interpreter; on Windows these convert to the wide-character APIs so
++// non-ASCII names work.  Defined in interp.cpp.
++
+ // Reads a whole file into `out'; false when it cannot be opened, in which
+ // case `err' (when given) receives the system's message for the failure.
+ bool readWholeFile(const std::string& path, std::string& out, std::string* err = nullptr);
+ 
++std::FILE* openFile(const std::string& path, const char* mode);
++// Opens a file for reading; -1 on failure with `err' set.  `isDir' is set
++// when the path names a directory (which is not opened).
++int openReadFd(const std::string& path, std::string& err, bool& isDir);
++long readFd(int fd, char* buf, size_t n);
++void closeFd(int fd);
++std::FILE* openPipe(const std::string& cmd, bool forWriting);
++int closePipe(std::FILE* p);  // the command's exit status, awk-style
++int runSystem(const std::string& cmd);
++std::vector<std::string> environmentStrings();
++
+ // ------------------------------------------------------------------ interpreter
+ class Interp {
+ public:
+@@ -364,20 +400,56 @@
+     // The name runtime diagnostics report.  main() sets it, so one run prints
+     // the same progname in its usage, its --version and its error messages.
+     void setProgName(const std::string& name) { progName_ = name; }
++    // ARGV[0]: the name the interpreter was invoked by.
++    void setArgv0(const std::string& name) { argv0_ = name; }
+ 
+ private:
++    // An input source read incrementally, so records are processed as they
++    // arrive (pipelines, `tail -f', interactive input) and memory stays
++    // bounded by the longest record rather than the whole input.
+     struct Reader {
++        int fd = -1;
++        std::FILE* pipe = nullptr;  // set for `cmd | getline'
++        bool ownsFd = false;
++        bool eof = false;
+         std::string data;
+         size_t pos = 0;
++        int status = 0;  // a pipe's exit status, once it has been closed
++        ~Reader();
++    };
++    using ReaderPtr = std::shared_ptr<Reader>;
++
++    // A resolved assignment target, so `a[i++] += 1' evaluates i++ once.
++    struct LRef {
++        int kind = 0;  // 0: special variable by name, 1: cell, 2: field
++        CellPtr cell;
++        int field = 0;
++        Expr* expr = nullptr;
+     };
+ 
+     const Program* prog_ = nullptr;
+     std::string progName_ = AWK_PROGNAME;
++    std::string argv0_ = "awk";
+ 
+-    std::map<std::string, std::shared_ptr<Cell> > globals_;
+-    std::vector<Cell*> frame_;
++    std::map<std::string, CellPtr> globals_;
++    std::vector<CellPtr> frame_;
+     std::vector<std::string> frameNames_;
+-    std::vector<std::shared_ptr<Cell> > frameOwned_;
++
++    // Cells of the built-in variables the interpreter itself reads all the
++    // time; globals are never removed, so these stay valid.
++    Cell* convfmt_ = nullptr;
++    Cell* ofmt_ = nullptr;
++    Cell* subsep_ = nullptr;
++    Cell* ignorecase_ = nullptr;
++    Cell* ofs_ = nullptr;
++    Cell* ors_ = nullptr;
++    Cell* rs_ = nullptr;
++    Cell* rt_ = nullptr;
++    Cell* nr_ = nullptr;
++    Cell* fnr_ = nullptr;
++
++    Value retVal_;       // set by `return', read by the caller
++    int exitCode_ = 0;   // set by `exit expr'
+ 
+     std::string record_;
+     std::vector<Value> fields_;  // 0-based; $1 is fields_[0]
+@@ -393,6 +465,7 @@
+         FieldSplit mode;
+         std::string value;               // the FS or FPAT text
+         std::vector<FieldWidth> widths;  // the parsed FIELDWIDTHS
++        bool paragraph = false;          // RS == "": newline also separates
+         SplitSpec() : mode(FieldSplit::FS), value(" ") {}
+     };
+ 
+@@ -405,16 +478,19 @@
+     size_t argIdx_ = 1;
+     bool openedInput_ = false;
+     bool stdinRead_ = false;
+-    std::unique_ptr<Reader> current_;
++    ReaderPtr current_;
++    ReaderPtr stdin_;              // shared by main input and getline < "-"
+     bool currentFailed_ = false;  // the open failed; BEGINFILE can still skip it
+ 
+-    std::map<std::string, std::unique_ptr<std::ofstream> > outFiles_;
++    std::map<std::string, std::FILE*> outFiles_;
+     std::map<std::string, std::FILE*> outPipes_;
+-    std::map<std::string, std::shared_ptr<Reader> > inFiles_;
++    std::map<std::string, ReaderPtr> inFiles_;
+ 
+     // Keyed by (IGNORECASE, pattern): the same pattern compiles differently
+     // depending on the flag, which the program can change at any time.
+-    std::map<std::pair<bool, std::string>, Regex> regexCache_;
++    // Bounded: a program that builds patterns from its input would otherwise
++    // grow it by one entry per record.
++    std::map<std::pair<bool, std::string>, std::shared_ptr<const Regex> > regexCache_;
+     std::set<const Rule*> rangesActive_;
+ 
+     std::mt19937 rng_;
+@@ -425,17 +501,21 @@
+     Cell* cellFor(const std::string& name);
+     Cell* findCell(const std::string& name);
+     Cell* arrayFor(const std::string& name);
++    const CellPtr& varCell(Expr* e);
+     // Resolves a name or a chain of subscripts to its cell; see interp.cpp.
+-    Cell* cellOf(Expr* e, bool makeArrays);
+-    Cell* deleteBase(Expr* e);
+-    Cell* peekCell(Expr* e);
+-    std::shared_ptr<Cell> holderOf(Expr* e);
++    CellPtr cellOf(Expr* e, bool makeArrays);
++    CellPtr deleteBase(Expr* e);
++    CellPtr peekCell(Expr* e);
+     std::string cellLabel(Expr* e);
+     Value readCell(Cell* c, Expr* where);
+     void writeCell(Cell* c, const Value& v, Expr* where);
+     std::string joinKey(const std::vector<ExprPtr>& kids, size_t from);
+     Value getVar(const std::string& name);
+     void setVar(const std::string& name, const Value& v);
++    LRef resolveLvalue(Expr* lv);
++    Value readRef(const LRef& r);
++    void writeRef(const LRef& r, const Value& v);
++    int fieldIndex(const Value& v);
+ 
+     void ensureFields();
+     void setRecord(const std::string& s);
+@@ -451,12 +531,18 @@
+     bool truth(const Value& v);
+     bool ignoreCase();
+     int compare(const Value& a, const Value& b);
++    std::string subsep();
+ 
+     // --- regular expressions
+-    const Regex& compileRegex(const std::string& pat);
++    std::shared_ptr<const Regex> compileRegex(const std::string& pat);
+     bool regexTest(const std::string& pat, const std::string& s);
+     std::string regexArgValue(Expr* e);
+-    std::vector<std::string> splitString(const std::string& s, const std::string& fs);
++    // `seps', when given, receives (index, text) for each separator, the way
++    // split()'s fourth argument reports them.  `nlSep' makes newline a
++    // separator too (paragraph mode with a single-character FS).
++    std::vector<std::string> splitString(const std::string& s, const std::string& fs,
++                                         std::vector<std::pair<long, std::string> >* seps = nullptr,
++                                         bool nlSep = false);
+     // `seps', when given, receives the n+1 separators patsplit() reports.
+     std::vector<std::string> splitFpat(const std::string& s, const std::string& pat,
+                                        std::vector<std::string>* seps = nullptr);
+@@ -470,22 +556,21 @@
+ 
+     // --- evaluation
+     Value eval(Expr* e);
+-    void exec(Stmt* s);
++    Ctl exec(Stmt* s);
+     void assign(Expr* lv, const Value& v);
+-    Value getLValue(Expr* lv);
+     Value callFunction(const std::string& name, const std::vector<ExprPtr>& args);
+     Value invokeFunction(const Function& fn, const std::vector<Value>& values,
+-                         const std::vector<Cell*>& refs);
++                         const std::vector<CellPtr>& refs);
+     Value callBuiltin(const std::string& name, const std::vector<ExprPtr>& args);
+ 
+     // An argument that has to be an array: a name or an element, never
+     // something already holding a scalar.  The cell is created as an array.
+-    Cell* arrayArg(Expr* e, const std::string& msg);
++    CellPtr arrayArg(Expr* e, const std::string& msg);
+ 
+     // --- asort()/asorti()
+     struct SortItem {
+         std::string key;
+-        std::shared_ptr<Cell> cell;
++        CellPtr cell;
+     };
+     enum SortMode { SortValType, SortValNum, SortValStr, SortIndStr, SortIndNum };
+     Value sortArray(const std::string& name, const std::vector<ExprPtr>& args);
+@@ -498,15 +583,19 @@
+     void execPrintf(Stmt* s);
+     std::string formatPrintf(const std::vector<ExprPtr>& exprs);
+     void writeOut(const std::string& s, int redir, const std::string& target);
++    void flushAll();
+ 
+     // --- input
++    ReaderPtr stdinReader();
++    bool fillReader(Reader& r);
+     bool openNextInput();
+     bool readRecord(Reader& r, std::string& out);
+     bool nextMainRecord(std::string& out);
+     void endCurrentFile();
+     void mainLoop();
+-    void runActions(const std::vector<Rule>& rules);
+-    void runRule(const Rule& r);
++    Ctl runActions(const std::vector<Rule>& rules);
++    void topLevel(Ctl c, const char* where);
++    Ctl runRule(const Rule& r);
+ 
+     // Writes "<progname>: <msg>" to stderr after flushing any pending output.
+     void diag(const std::string& msg);
+--- a/lexer.cpp	2026-12-05 16:23:36.806278147 -0500
++++ b/lexer.cpp	2026-12-05 16:25:27.126443948 -0500
+@@ -37,6 +37,60 @@
+     return names.count(s) != 0;
+ }
+ 
++std::string decodeEscapes(const std::string& raw) {
++    std::string s;
++    s.reserve(raw.size());
++    for (size_t i = 0; i < raw.size(); ++i) {
++        char ch = raw[i];
++        if (ch != '\\' || i + 1 >= raw.size()) {
++            s.push_back(ch);  // a trailing lone backslash stays as it is
++            continue;
++        }
++        char e = raw[++i];
++        switch (e) {
++            case 'n': s.push_back('\n'); break;
++            case 't': s.push_back('\t'); break;
++            case 'r': s.push_back('\r'); break;
++            case 'a': s.push_back('\a'); break;
++            case 'b': s.push_back('\b'); break;
++            case 'f': s.push_back('\f'); break;
++            case 'v': s.push_back('\v'); break;
++            case '\\': s.push_back('\\'); break;
++            case '"': s.push_back('"'); break;
++            case '/': s.push_back('/'); break;
++            case '0': case '1': case '2': case '3':
++            case '4': case '5': case '6': case '7': {
++                int v = 0, k = 0;
++                while (k < 3 && i < raw.size() && raw[i] >= '0' && raw[i] <= '7') {
++                    v = v * 8 + (raw[i] - '0');
++                    ++i;
++                    ++k;
++                }
++                --i;  // the loop's ++i moves past the last digit
++                s.push_back((char)v);
++                break;
++            }
++            case 'x': {
++                int v = 0, k = 0;
++                while (k < 2 && i + 1 < raw.size() && std::isxdigit((unsigned char)raw[i + 1])) {
++                    char h = raw[++i];
++                    int d = (h >= '0' && h <= '9') ? h - '0'
++                            : (h >= 'a' && h <= 'f') ? h - 'a' + 10
++                                                    : h - 'A' + 10;
++                    v = v * 16 + d;
++                    ++k;
++                }
++                s.push_back(k == 0 ? 'x' : (char)v);
++                break;
++            }
++            default:  // unknown escape: the character itself, as gawk does
++                s.push_back(e);
++                break;
++        }
++    }
++    return s;
++}
++
+ Lexer::Lexer(std::string src) : src_(std::move(src)) {}
+ 
+ void Lexer::skipBlanks() {
+@@ -113,107 +167,111 @@
+         return finish(T_NL);
+     }
+ 
+-    // ---- string literal
++    // ---- string literal.  The raw text up to the closing quote is collected
++    // first (a backslash-newline continues the string onto the next line and
++    // contributes nothing), then decodeEscapes() turns it into the value.
+     if (c == '"') {
+         ++pos_;
+-        std::string s;
+-        while (pos_ < src_.size() && src_[pos_] != '"') {
++        std::string raw;
++        bool closed = false;
++        while (pos_ < src_.size()) {
+             char ch = src_[pos_];
+-            if (ch == '\n') throw AwkError{"newline in string literal"};
+-            if (ch != '\\') {
+-                s.push_back(ch);
++            if (ch == '"') {
+                 ++pos_;
+-                continue;
++                closed = true;
++                break;
+             }
+-            ++pos_;
+-            if (pos_ >= src_.size()) break;
+-            char e = src_[pos_];
+-            switch (e) {
+-                case 'n': s.push_back('\n'); ++pos_; break;
+-                case 't': s.push_back('\t'); ++pos_; break;
+-                case 'r': s.push_back('\r'); ++pos_; break;
+-                case 'a': s.push_back('\a'); ++pos_; break;
+-                case 'b': s.push_back('\b'); ++pos_; break;
+-                case 'f': s.push_back('\f'); ++pos_; break;
+-                case 'v': s.push_back('\v'); ++pos_; break;
+-                case '\\': s.push_back('\\'); ++pos_; break;
+-                case '"': s.push_back('"'); ++pos_; break;
+-                case '/': s.push_back('/'); ++pos_; break;
+-                case '0': case '1': case '2': case '3':
+-                case '4': case '5': case '6': case '7': {
+-                    int v = 0, k = 0;
+-                    while (k < 3 && pos_ < src_.size() && src_[pos_] >= '0' && src_[pos_] <= '7') {
+-                        v = v * 8 + (src_[pos_] - '0');
+-                        ++pos_;
+-                        ++k;
+-                    }
+-                    s.push_back((char)v);
+-                    break;
+-                }
+-                case 'x': {
+-                    ++pos_;
+-                    int v = 0, k = 0;
+-                    while (k < 2 && pos_ < src_.size() && std::isxdigit((unsigned char)src_[pos_])) {
+-                        char h = src_[pos_];
+-                        int d = (h >= '0' && h <= '9') ? h - '0'
+-                                : (h >= 'a' && h <= 'f') ? h - 'a' + 10
+-                                                        : h - 'A' + 10;
+-                        v = v * 16 + d;
+-                        ++pos_;
+-                        ++k;
+-                    }
+-                    if (k == 0)
+-                        s.push_back('x');
+-                    else
+-                        s.push_back((char)v);
+-                    break;
++            if (ch == '\n') throw AwkError{"newline in string literal at line " + std::to_string(line_)};
++            if (ch == '\\' && pos_ + 1 < src_.size()) {
++                const char nx = src_[pos_ + 1];
++                if (nx == '\n' || (nx == '\r' && pos_ + 2 < src_.size() && src_[pos_ + 2] == '\n')) {
++                    pos_ += (nx == '\n') ? 2 : 3;
++                    ++line_;
++                    continue;
+                 }
+-                default:
+-                    s.push_back(e);
+-                    ++pos_;
+-                    break;
++                raw.push_back(ch);
++                raw.push_back(nx);
++                pos_ += 2;
++                continue;
+             }
++            raw.push_back(ch);
++            ++pos_;
+         }
+-        if (pos_ >= src_.size() || src_[pos_] != '"') throw AwkError{"unterminated string literal"};
+-        ++pos_;
+-        t.text = s;
++        if (!closed) throw AwkError{"unterminated string literal"};
++        t.text = decodeEscapes(raw);
+         return finish(T_STR);
+     }
+ 
+-    // ---- regexp literal (only where the grammar wants an operand)
++    // ---- regexp literal (only where the grammar wants an operand).  A '/'
++    // inside a bracket expression does not end the regexp, so brackets are
++    // scanned as a unit, including [:class:], [.x.] and [=x=] items and a
++    // leading ']' that is a literal member.
+     if (c == '/' && primary) {
+         ++pos_;
+         std::string p;
+-        bool inClass = false;
+         bool closed = false;
+         while (pos_ < src_.size()) {
+             char ch = src_[pos_];
+             if (ch == '\\') {
+-                if (pos_ + 1 < src_.size() && src_[pos_ + 1] == '/') {
++                const char nx = (pos_ + 1 < src_.size()) ? src_[pos_ + 1] : '\0';
++                if (nx == '/') {
+                     p.push_back('/');
+                     pos_ += 2;
+                     continue;
+                 }
++                if (nx == '\n') {  // continuation: drop both characters
++                    pos_ += 2;
++                    ++line_;
++                    continue;
++                }
+                 p.push_back(ch);
+                 ++pos_;
+                 if (pos_ < src_.size()) {
+-                    if (src_[pos_] == '\n') ++line_;
+                     p.push_back(src_[pos_]);
+                     ++pos_;
+                 }
+                 continue;
+             }
+             if (ch == '[') {
+-                inClass = true;
+-            } else if (ch == ']') {
+-                inClass = false;
+-            } else if (ch == '/' && !inClass) {
++                size_t j = pos_ + 1;
++                if (j < src_.size() && src_[j] == '^') ++j;
++                if (j < src_.size() && src_[j] == ']') ++j;  // literal ']' first
++                bool ok = false;
++                while (j < src_.size() && src_[j] != '\n') {
++                    const char b = src_[j];
++                    if (b == '[' && j + 1 < src_.size() &&
++                        (src_[j + 1] == ':' || src_[j + 1] == '.' || src_[j + 1] == '=')) {
++                        const char kind = src_[j + 1];
++                        size_t k = j + 2;
++                        while (k + 1 < src_.size() && src_[k] != '\n' &&
++                               !(src_[k] == kind && src_[k + 1] == ']'))
++                            ++k;
++                        if (k + 1 >= src_.size() || src_[k] == '\n') break;
++                        j = k + 2;
++                        continue;
++                    }
++                    if (b == '\\' && j + 1 < src_.size() && src_[j + 1] != '\n') {
++                        j += 2;
++                        continue;
++                    }
++                    if (b == ']') {
++                        ok = true;
++                        ++j;
++                        break;
++                    }
++                    ++j;
++                }
++                if (!ok) throw AwkError{"unterminated regexp literal"};
++                p.append(src_, pos_, j - pos_);
++                pos_ = j;
++                continue;
++            }
++            if (ch == '/') {
+                 ++pos_;
+                 closed = true;
+                 break;
+-            } else if (ch == '\n') {
+-                break;
+             }
++            if (ch == '\n') break;
+             p.push_back(ch);
+             ++pos_;
+         }
+--- a/parser.cpp	2026-12-05 16:23:36.806561345 -0500
++++ b/parser.cpp	2026-12-05 16:25:49.400879051 -0500
+@@ -145,7 +145,11 @@
+     // asort/asorti(src, dest, how).
+     if (e->kind == ExprKind::Call) {
+         size_t argc = e->kids.size();
+-        if (e->str == "split" && argc >= 2) collectArrayName(e->kids[1].get(), params, out);
++        if (e->str == "split") {
++            if (argc >= 2) collectArrayName(e->kids[1].get(), params, out);
++            if (argc >= 4) collectArrayName(e->kids[3].get(), params, out);
++        }
++        if (e->str == "match" && argc >= 3) collectArrayName(e->kids[2].get(), params, out);
+         if (e->str == "patsplit") {
+             if (argc >= 2) collectArrayName(e->kids[1].get(), params, out);
+             if (argc >= 4) collectArrayName(e->kids[3].get(), params, out);
+@@ -173,6 +177,15 @@
+     enum BlockKind { BlkNone, BlkBeginFile, BlkEndFile };
+     BlockKind block_ = BlkNone;
+ 
++    // Parameters of the function whose body is being parsed (empty outside
++    // one): a name found here is that parameter, by position.
++    std::vector<std::string> curParams_;
++    // Every name used as a variable or array, with the line of its first use,
++    // to report a function name used that way (`foo (x)' with a space).
++    std::map<std::string, int> usedNames_;
++
++    ExprPtr makeVar(const std::string& name, int line);
++
+     Token peek(bool primary = false) { return lx_.peek(primary); }
+     Token peekP() { return lx_.peek(true); }
+     void adv() { lx_.advance(); }
+@@ -313,9 +326,31 @@
+         // Rules may follow one another directly: `p1 { ... } p2 { ... }'.
+         // Separators are consumed by the loop head.
+     }
++
++    // A user function's name used as a variable or an array is an error.
++    // The usual way to get here is a call with a space before the '(':
++    // `foo (x)' lexes as the variable foo concatenated with (x).
++    for (std::map<std::string, int>::const_iterator it = usedNames_.begin();
++         it != usedNames_.end(); ++it) {
++        if (p.funcs.count(it->first))
++            throw AwkError{"line " + std::to_string(it->second) + ": function `" + it->first +
++                           "' called with space between name and `(', or used as a variable"
++                           " or an array"};
++    }
+     return p;
+ }
+ 
++ExprPtr Parser::makeVar(const std::string& name, int line) {
++    ExprPtr e(new Expr(ExprKind::Var));
++    e->str = name;
++    for (size_t i = 0; i < curParams_.size(); ++i)
++        if (curParams_[i] == name) e->slot = (int)i;
++    if (e->slot < 0)
++        e->special = (name == "NF" || name == "FS" || name == "FPAT" || name == "FIELDWIDTHS");
++    usedNames_.insert(std::make_pair(name, line));
++    return e;
++}
++
+ void Parser::parseFunction(Program& p) {
+     Token nt = peek();
+     if (nt.type != T_NAME && nt.type != T_FUNC_NAME) err("expected a function name");
+@@ -341,7 +376,9 @@
+     }
+     expect(T_RPAREN, "')'");
+     skipNL();
++    curParams_ = f.params;
+     f.body = parseBlock();
++    curParams_.clear();
+ 
+     std::set<std::string> ps(f.params.begin(), f.params.end());
+     std::set<std::string> arrs;
+@@ -404,6 +441,7 @@
+ }
+ 
+ StmtPtr Parser::parseStmt() {
++    stackCheck();
+     Token t = peek();
+     switch (t.type) {
+         case T_LBRACE:
+@@ -479,13 +517,13 @@
+                     Token at2 = peek();
+                     if (at2.type != T_NAME) err("expected an array name after 'in'");
+                     adv();
+-                    ExprPtr arr(new Expr(ExprKind::Var));
+-                    arr->str = at2.text;
++                    ExprPtr arr = makeVar(at2.text, at2.line);
+                     arr = parseSubscriptChain(std::move(arr));
+                     expect(T_RPAREN, "')'");
+                     skipNL();
+                     StmtPtr s(new Stmt(StmtKind::ForIn));
+                     s->name = vt.text;
++                    s->exprs.push_back(makeVar(vt.text, vt.line));
+                     s->arrExpr = std::move(arr);
+                     s->kids.push_back(parseStmt());
+                     return s;
+@@ -557,8 +595,7 @@
+             Token nt = peek();
+             if (nt.type != T_NAME) err("expected an array name after 'delete'");
+             adv();
+-            ExprPtr target(new Expr(ExprKind::Var));
+-            target->str = nt.text;
++            ExprPtr target = makeVar(nt.text, nt.line);
+             StmtPtr s(new Stmt(StmtKind::DeleteAll));
+             s->name = nt.text;
+             if (at(T_LBRACKET)) {
+@@ -635,6 +672,7 @@
+ 
+ // ---------------------------------------------------------------- expressions
+ ExprPtr Parser::parseExpr(bool noGT) {
++    stackCheck();
+     ExprPtr lhs = parseTernary(noGT);
+     Tok t = type();
+     if (!isAssignTok(t)) return lhs;
+@@ -702,8 +740,7 @@
+         Token nm = peek();
+         if (nm.type != T_NAME) err("expected an array name after 'in'");
+         adv();
+-        ExprPtr base(new Expr(ExprKind::Var));
+-        base->str = nm.text;
++        ExprPtr base = makeVar(nm.text, nm.line);
+         base = parseSubscriptChain(std::move(base));
+         ExprPtr e(new Expr(ExprKind::In));
+         e->arrBase = std::move(base);
+@@ -802,6 +839,7 @@
+ }
+ 
+ ExprPtr Parser::parseUnary(bool noGT) {
++    stackCheck();
+     Tok t = type();
+     if (t == T_MINUS || t == T_PLUS || t == T_NOT) {
+         adv();
+@@ -827,6 +865,7 @@
+ }
+ 
+ ExprPtr Parser::parsePostfix() {
++    stackCheck();
+     if (at(T_INCR) || at(T_DECR)) {
+         Tok t = type();
+         adv();
+@@ -849,6 +888,7 @@
+ }
+ 
+ ExprPtr Parser::parseFieldOperand() {
++    stackCheck();
+     if (at(T_INCR) || at(T_DECR)) {
+         Tok t = type();
+         adv();
+@@ -872,8 +912,7 @@
+ // Parses a subscript list for array `name'.  The cursor is on '[' and is left
+ // after the matching ']'.
+ ExprPtr Parser::parseSubscript(const std::string& name) {
+-    ExprPtr base(new Expr(ExprKind::Var));
+-    base->str = name;
++    ExprPtr base = makeVar(name, peek().line);
+     return parseSubscriptChain(std::move(base));
+ }
+ 
+@@ -912,9 +951,7 @@
+     if (t.type == T_NAME) {
+         adv();
+         if (at(T_LBRACKET)) return parseSubscript(t.text);
+-        ExprPtr e(new Expr(ExprKind::Var));
+-        e->str = t.text;
+-        return e;
++        return makeVar(t.text, t.line);
+     }
+     err("expected an assignment target");
+ }
+@@ -1001,9 +1038,7 @@
+         case T_NAME: {
+             adv();
+             if (at(T_LBRACKET)) return parseSubscript(t.text);
+-            ExprPtr e(new Expr(ExprKind::Var));
+-            e->str = t.text;
+-            return e;
++            return makeVar(t.text, t.line);
+         }
+         case T_FUNC_NAME: {
+             adv();
+--- a/interp.cpp	2026-12-05 16:23:36.807028740 -0500
++++ b/interp.cpp	2026-12-05 16:38:56.100616701 -0500
+@@ -4,31 +4,200 @@
+ 
+ #include <algorithm>
+ #include <cerrno>
++#include <climits>
++#include <cstdint>
+ #include <exception>
+ 
++#include <fcntl.h>
++#include <sys/stat.h>
++#include <sys/types.h>
++
+ #if defined(_WIN32)
+-#  if defined(_DLL)
+-extern "C" __declspec(dllimport) char** _environ;
+-#  else
+-extern "C" char** _environ;
++#  ifndef NOMINMAX
++#    define NOMINMAX
++#  endif
++#  ifndef WIN32_LEAN_AND_MEAN
++#    define WIN32_LEAN_AND_MEAN
+ #  endif
+-#  define AWK_ENVIRON _environ
+-#  define AWK_POPEN _popen
+-#  define AWK_PCLOSE _pclose
++#  include <io.h>
++#  include <process.h>
++#  include <windows.h>
+ #else
++#  include <sys/wait.h>
+ #  include <unistd.h>
+ extern "C" char** environ;
+-#  define AWK_ENVIRON environ
+-#  define AWK_POPEN popen
+-#  define AWK_PCLOSE pclose
+ #endif
+ 
+ namespace awk {
+ 
++// ================================================================== stack guard
++
++namespace {
++// Addresses are kept as integers: only their distance apart matters.
++uintptr_t gStackBase = 0;
++size_t gStackBudget = 0;
++
++uintptr_t stackHere() {
++    volatile char here = 0;
++    return (uintptr_t)&here;
++}
++}  // namespace
++
++void stackInit(size_t budgetBytes) {
++    gStackBase = stackHere();
++    gStackBudget = budgetBytes;
++}
++
++void stackCheck() {
++    if (gStackBudget == 0) return;
++    const uintptr_t p = stackHere();
++    // Stacks grow downwards on every platform this targets.
++    if (p < gStackBase && (size_t)(gStackBase - p) > gStackBudget)
++        throw AwkError{"function calls or expressions nested too deeply (out of stack space)"};
++}
++
++// ================================================================== platform
++
++namespace {
++
++#if defined(_WIN32)
++std::wstring widen(const std::string& s) {
++    if (s.empty()) return std::wstring();
++    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
++    if (n <= 0) {  // not valid UTF-8: fall back to the ANSI code page
++        n = MultiByteToWideChar(CP_ACP, 0, s.data(), (int)s.size(), nullptr, 0);
++        std::wstring w((size_t)n, L'\0');
++        MultiByteToWideChar(CP_ACP, 0, s.data(), (int)s.size(), &w[0], n);
++        return w;
++    }
++    std::wstring w((size_t)n, L'\0');
++    MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), &w[0], n);
++    return w;
++}
++
++std::string narrow(const wchar_t* w, size_t len) {
++    if (len == 0) return std::string();
++    int n = WideCharToMultiByte(CP_UTF8, 0, w, (int)len, nullptr, 0, nullptr, nullptr);
++    std::string s((size_t)n, '\0');
++    WideCharToMultiByte(CP_UTF8, 0, w, (int)len, &s[0], n, nullptr, nullptr);
++    return s;
++}
++#else
++// Turns a wait() status into what awk reports: the exit status, or 256 plus
++// the signal number for a command killed by a signal (512 plus it when the
++// signal also dumped core), as gawk does.
++int waitStatus(int st) {
++    if (st == -1) return -1;
++    if (WIFEXITED(st)) return WEXITSTATUS(st);
++    if (WIFSIGNALED(st)) {
++#  ifdef WCOREDUMP
++        if (WCOREDUMP(st)) return 512 + WTERMSIG(st);
++#  endif
++        return 256 + WTERMSIG(st);
++    }
++    return st;
++}
++#endif
++
++}  // namespace
++
++std::FILE* openFile(const std::string& path, const char* mode) {
++#if defined(_WIN32)
++    return _wfopen(widen(path).c_str(), widen(mode).c_str());
++#else
++    return std::fopen(path.c_str(), mode);
++#endif
++}
++
++int openReadFd(const std::string& path, std::string& err, bool& isDir) {
++    isDir = false;
++#if defined(_WIN32)
++    const std::wstring w = widen(path);
++    struct _stat64 st;
++    if (_wstat64(w.c_str(), &st) == 0 && (st.st_mode & _S_IFDIR)) {
++        isDir = true;
++        return -1;
++    }
++    int fd = _wopen(w.c_str(), _O_RDONLY | _O_BINARY);
++#else
++    int fd = ::open(path.c_str(), O_RDONLY);
++    if (fd >= 0) {
++        struct stat st;
++        if (fstat(fd, &st) == 0 && S_ISDIR(st.st_mode)) {
++            ::close(fd);
++            isDir = true;
++            return -1;
++        }
++    }
++#endif
++    if (fd < 0) err = std::strerror(errno);
++    return fd;
++}
++
++long readFd(int fd, char* buf, size_t n) {
++#if defined(_WIN32)
++    return (long)_read(fd, buf, (unsigned)n);
++#else
++    for (;;) {
++        ssize_t got = ::read(fd, buf, n);
++        if (got < 0 && errno == EINTR) continue;
++        return (long)got;
++    }
++#endif
++}
++
++void closeFd(int fd) {
++#if defined(_WIN32)
++    _close(fd);
++#else
++    ::close(fd);
++#endif
++}
++
++std::FILE* openPipe(const std::string& cmd, bool forWriting) {
++#if defined(_WIN32)
++    // Binary mode, so output sent to a command has the same LF line endings
++    // as everything else this program writes.
++    return _wpopen(widen(cmd).c_str(), forWriting ? L"wb" : L"rb");
++#else
++    return popen(cmd.c_str(), forWriting ? "w" : "r");
++#endif
++}
++
++int closePipe(std::FILE* p) {
++#if defined(_WIN32)
++    return _pclose(p);
++#else
++    return waitStatus(pclose(p));
++#endif
++}
++
++int runSystem(const std::string& cmd) {
++#if defined(_WIN32)
++    return _wsystem(widen(cmd).c_str());
++#else
++    return waitStatus(std::system(cmd.c_str()));
++#endif
++}
++
++std::vector<std::string> environmentStrings() {
++    std::vector<std::string> v;
++#if defined(_WIN32)
++    wchar_t* block = GetEnvironmentStringsW();
++    if (!block) return v;
++    for (const wchar_t* e = block; *e; e += wcslen(e) + 1)
++        if (*e != L'=') v.push_back(narrow(e, wcslen(e)));  // skip "=C:=C:\\..." entries
++    FreeEnvironmentStringsW(block);
++#else
++    for (char** e = environ; e && *e; ++e) v.push_back(std::string(*e));
++#endif
++    return v;
++}
++
+ // ================================================================== helpers
+ 
+ bool readWholeFile(const std::string& path, std::string& out, std::string* err) {
+-    std::FILE* f = std::fopen(path.c_str(), "rb");
++    std::FILE* f = openFile(path, "rb");
+     if (!f) {
+         if (err) *err = std::strerror(errno);
+         return false;
+@@ -136,18 +305,32 @@
+     return i + 1 == fmt.size() && std::strchr("eEfFgG", fmt[i]) != nullptr;
+ }
+ 
++// NaN and infinity are spelled here rather than by the C runtime, which
++// differs between platforms (MSVC prints NaN as "-nan(ind)").  The sign of a
++// NaN is shown, as glibc does: log(-1) is "-nan".
++std::string nanInfText(double d) {
++    if (std::isnan(d)) return std::signbit(d) ? "-nan" : "nan";
++    return d < 0 ? "-inf" : "inf";
++}
++
+ std::string numToStr(double d, const std::string& fmt) {
+-    if (std::isnan(d)) return "nan";
+-    if (std::isinf(d)) return d < 0 ? "-inf" : "inf";
++    if (std::isnan(d) || std::isinf(d)) return nanInfText(d);
+     if (d == std::floor(d)) {  // integral values always print in full
+         char buf[512];
+         std::snprintf(buf, sizeof buf, "%.0f", d);
+         return std::string(buf);
+     }
+     std::string f = validFloatFormat(fmt) ? fmt : std::string("%.6g");
++    // The `'' (thousands grouping) flag does nothing in the C locale, and the
++    // Microsoft C runtime rejects it outright, so it is dropped.
++    f.erase(std::remove(f.begin(), f.end(), '\''), f.end());
+     char buf[512];
+-    std::snprintf(buf, sizeof buf, f.c_str(), d);
+-    return std::string(buf);
++    int n = std::snprintf(buf, sizeof buf, f.c_str(), d);
++    if (n < 0) return std::string();
++    if ((size_t)n < sizeof buf) return std::string(buf, (size_t)n);
++    std::vector<char> big((size_t)n + 1);  // a wide CONVFMT such as "%600.2f"
++    std::snprintf(big.data(), big.size(), f.c_str(), d);
++    return std::string(big.data(), (size_t)n);
+ }
+ 
+ // ---------------------------------------------------------------- integers
+@@ -217,12 +400,6 @@
+     return std::string(big.data(), (size_t)n);
+ }
+ 
+-std::vector<std::string> environmentStrings() {
+-    std::vector<std::string> v;
+-    for (char** e = AWK_ENVIRON; e && *e; ++e) v.push_back(std::string(*e));
+-    return v;
+-}
+-
+ // IGNORECASE comparison folding: ASCII letters only, like gawk's byte-wise
+ // case folding in the default C locale.
+ std::string foldCase(const std::string& s) {
+@@ -240,14 +417,6 @@
+     return true;
+ }
+ 
+-bool readWholeStdin(std::string& out) {
+-    out.clear();
+-    char buf[8192];
+-    size_t n;
+-    while ((n = std::fread(buf, 1, sizeof buf, stdin)) > 0) out.append(buf, n);
+-    return true;
+-}
+-
+ // Replacement text for sub/gsub/gensub: `&' is the whole match.  gensub also
+ // understands `\1'..`\9' group references, and drops the backslash of any
+ // other escape; sub/gsub leave an unknown escape alone.
+@@ -625,6 +794,20 @@
+ Interp::Interp() : rng_(1u) {}
+ 
+ void Interp::initVars(const std::vector<std::string>& operands) {
++    // The interpreter's own handles on built-in variables come first: setting
++    // the defaults below already uses some of them (FPAT compiles a regex,
++    // which reads IGNORECASE).
++    convfmt_ = cellFor("CONVFMT");
++    ofmt_ = cellFor("OFMT");
++    subsep_ = cellFor("SUBSEP");
++    ignorecase_ = cellFor("IGNORECASE");
++    ofs_ = cellFor("OFS");
++    ors_ = cellFor("ORS");
++    rs_ = cellFor("RS");
++    rt_ = cellFor("RT");
++    nr_ = cellFor("NR");
++    fnr_ = cellFor("FNR");
++
+     setVar("FS", Value::Str(" "));
+     setVar("OFS", Value::Str(" "));
+     setVar("ORS", Value::Str("\n"));
+@@ -647,10 +830,11 @@
+     // an assignment made by the program (or with -v) does that.
+     fieldMode_ = FieldSplit::FS;
+ 
++
+     Cell* argv = cellFor("ARGV");
+     argv->isArray = true;
+     argv->arr.clear();
+-    setElem(argv->arr, "0", Value::Str("awk"));
++    setElem(argv->arr, "0", Value::Str(argv0_));
+     // Command-line text is user input, so it is strnum like a field: ARGV[1]
+     // holding "10" compares numerically with 9.
+     for (size_t i = 0; i < operands.size(); ++i)
+@@ -670,10 +854,10 @@
+ 
+ Cell* Interp::cellFor(const std::string& name) {
+     for (size_t i = 0; i < frameNames_.size(); ++i)
+-        if (frameNames_[i] == name) return frame_[i];
+-    std::map<std::string, std::shared_ptr<Cell> >::iterator it = globals_.find(name);
++        if (frameNames_[i] == name) return frame_[i].get();
++    std::map<std::string, CellPtr>::iterator it = globals_.find(name);
+     if (it == globals_.end()) {
+-        std::shared_ptr<Cell> c(new Cell());
++        CellPtr c(new Cell());
+         Cell* raw = c.get();
+         globals_[name] = std::move(c);
+         return raw;
+@@ -690,11 +874,23 @@
+ 
+ Cell* Interp::findCell(const std::string& name) {
+     for (size_t i = 0; i < frameNames_.size(); ++i)
+-        if (frameNames_[i] == name) return frame_[i];
+-    std::map<std::string, std::shared_ptr<Cell> >::iterator it = globals_.find(name);
++        if (frameNames_[i] == name) return frame_[i].get();
++    std::map<std::string, CellPtr>::iterator it = globals_.find(name);
+     return it == globals_.end() ? static_cast<Cell*>(nullptr) : it->second.get();
+ }
+ 
++// The cell a Var expression names: its function's parameter slot, or the
++// global (looked up once and then cached in the expression).
++const CellPtr& Interp::varCell(Expr* e) {
++    if (e->slot >= 0) return frame_[(size_t)e->slot];
++    if (!e->global) {
++        CellPtr& g = globals_[e->str];
++        if (!g) g.reset(new Cell());
++        e->global = g;
++    }
++    return e->global;
++}
++
+ // Renders `a["1"][2]' the way gawk names an element in a diagnostic.
+ std::string Interp::cellLabel(Expr* e) {
+     if (!e) return std::string();
+@@ -711,69 +907,57 @@
+ // Resolves a variable name or a chain of subscripts to the cell it denotes,
+ // creating the sub-arrays on the way.  `makeArrays' marks the fresh cells the
+ // chain runs through as arrays; `delete a[i][j]' leaves a[i] alone, as gawk
+-// does.
+-Cell* Interp::cellOf(Expr* e, bool makeArrays) {
++// does.  Every step holds the cell by shared_ptr: evaluating a subscript can
++// run a user function that deletes the array being walked.
++CellPtr Interp::cellOf(Expr* e, bool makeArrays) {
+     if (!e) throw AwkError{"expected an array"};
+     if (e->kind == ExprKind::Var) {
+-        Cell* c = cellFor(e->str);
++        const CellPtr& c = varCell(e);
+         if (c->isScalar) throw AwkError{"attempt to use scalar `" + e->str + "' as an array"};
+         c->isArray = true;
+         return c;
+     }
+     if (e->kind != ExprKind::Index) throw AwkError{"attempt to use a scalar value as array"};
+-    Cell* base = cellOf(e->kids[0].get(), makeArrays);
++    CellPtr base = cellOf(e->kids[0].get(), makeArrays);
++    const std::string key = joinKey(e->kids, 1);
+     if (base->isScalar)
+         throw AwkError{"attempt to use scalar `" + cellLabel(e->kids[0].get()) + "' as an array"};
+     if (makeArrays) base->isArray = true;
+-    std::shared_ptr<Cell>& slot = base->arr[joinKey(e->kids, 1)];
++    CellPtr& slot = base->arr[key];
+     if (!slot) slot.reset(new Cell());
+-    return slot.get();
++    return slot;
+ }
+ 
+ // Same, but never creating anything: what isarray()/typeof() inspect.
+-Cell* Interp::peekCell(Expr* e) {
+-    if (!e) return nullptr;
+-    if (e->kind == ExprKind::Var) return findCell(e->str);
+-    if (e->kind != ExprKind::Index) return nullptr;
+-    Cell* base = peekCell(e->kids[0].get());
+-    if (!base || !base->isArray) return nullptr;
+-    std::map<std::string, std::shared_ptr<Cell> >::iterator it =
+-        base->arr.find(joinKey(e->kids, 1));
+-    return it == base->arr.end() ? nullptr : it->second.get();
++CellPtr Interp::peekCell(Expr* e) {
++    if (!e) return CellPtr();
++    if (e->kind == ExprKind::Var) {
++        if (e->slot >= 0) return frame_[(size_t)e->slot];
++        std::map<std::string, CellPtr>::iterator it = globals_.find(e->str);
++        return it == globals_.end() ? CellPtr() : it->second;
++    }
++    if (e->kind != ExprKind::Index) return CellPtr();
++    CellPtr base = peekCell(e->kids[0].get());
++    if (!base || !base->isArray) return CellPtr();
++    const std::string key = joinKey(e->kids, 1);
++    std::map<std::string, CellPtr>::iterator it = base->arr.find(key);
++    return it == base->arr.end() ? CellPtr() : it->second;
+ }
+ 
+ // The array a `delete a[i][j]' subscript list is taken from.  The name at the
+ // root becomes an array, but a sub-array that does not exist stays absent
+ // instead of springing into being.
+-Cell* Interp::deleteBase(Expr* e) {
+-    if (!e) return nullptr;
+-    if (e->kind == ExprKind::Var) return arrayFor(e->str);
+-    if (e->kind != ExprKind::Index) return nullptr;
+-    Cell* up = deleteBase(e->kids[0].get());
+-    if (!up) return nullptr;
++CellPtr Interp::deleteBase(Expr* e) {
++    if (!e) return CellPtr();
++    if (e->kind == ExprKind::Var) return cellOf(e, true);
++    if (e->kind != ExprKind::Index) return CellPtr();
++    CellPtr up = deleteBase(e->kids[0].get());
++    if (!up) return CellPtr();
++    const std::string key = joinKey(e->kids, 1);
+     if (up->isScalar)
+         throw AwkError{"attempt to use scalar `" + cellLabel(e->kids[0].get()) + "' as an array"};
+-    std::map<std::string, std::shared_ptr<Cell> >::iterator it =
+-        up->arr.find(joinKey(e->kids, 1));
+-    return it == up->arr.end() ? nullptr : it->second.get();
+-}
+-
+-// Keeps the cell a loop or builtin is working on alive even when the program
+-// deletes the array that holds it.
+-std::shared_ptr<Cell> Interp::holderOf(Expr* e) {
+-    if (!e) return std::shared_ptr<Cell>();
+-    if (e->kind == ExprKind::Var) {
+-        for (size_t i = 0; i < frameNames_.size(); ++i)
+-            if (frameNames_[i] == e->str) return std::shared_ptr<Cell>();
+-        std::map<std::string, std::shared_ptr<Cell> >::iterator it = globals_.find(e->str);
+-        return it == globals_.end() ? std::shared_ptr<Cell>() : it->second;
+-    }
+-    if (e->kind != ExprKind::Index) return std::shared_ptr<Cell>();
+-    Cell* base = peekCell(e->kids[0].get());
+-    if (!base) return std::shared_ptr<Cell>();
+-    std::map<std::string, std::shared_ptr<Cell> >::iterator it =
+-        base->arr.find(joinKey(e->kids, 1));
+-    return it == base->arr.end() ? std::shared_ptr<Cell>() : it->second;
++    std::map<std::string, CellPtr>::iterator it = up->arr.find(key);
++    return it == up->arr.end() ? CellPtr() : it->second;
+ }
+ 
+ Value Interp::readCell(Cell* c, Expr* where) {
+@@ -792,8 +976,14 @@
+     c->val = v;
+ }
+ 
++std::string Interp::subsep() {
++    const Value& v = subsep_->val;
++    return v.hasStr ? v.str : numToStr(v.num, "%.6g");
++}
++
+ std::string Interp::joinKey(const std::vector<ExprPtr>& kids, size_t from) {
+-    std::string sub = toStr(getVar("SUBSEP"));
++    if (kids.size() == from + 1) return toStr(eval(kids[from].get()));  // the usual case
++    const std::string sub = subsep();
+     std::string key;
+     for (size_t i = from; i < kids.size(); ++i) {
+         if (i > from) key += sub;
+@@ -818,9 +1008,9 @@
+     if (name == "NF") {
+         ensureFields();
+         double d = toNum(v);
+-        long long n = (long long)d;
+-        if (n < 0) throw AwkError{"negative value assigned to NF"};
+-        fields_.resize((size_t)n);
++        if (std::isnan(d) || d < 0) throw AwkError{"NF set to negative value"};
++        if (d > (double)INT_MAX) throw AwkError{"NF set to a value too large"};
++        fields_.resize((size_t)d);
+         rebuildRecord();
+         return;
+     }
+@@ -843,6 +1033,59 @@
+     }
+ }
+ 
++// A field number from a value: an error for a negative or absurd one rather
++// than undefined behaviour in the conversion to int.
++int Interp::fieldIndex(const Value& v) {
++    const double d = toNum(v);
++    if (std::isnan(d) || d < 0 || d > (double)INT_MAX)
++        throw AwkError{"attempt to access field " + numToStr(std::trunc(d), "%.6g")};
++    return (int)d;
++}
++
++// Resolves an assignment target once, so its subscripts or field number are
++// evaluated exactly once even when it is both read and written (`+=', `++',
++// sub() and gsub()).
++Interp::LRef Interp::resolveLvalue(Expr* lv) {
++    LRef r;
++    r.expr = lv;
++    if (!lv) throw AwkError{"missing assignment target"};
++    switch (lv->kind) {
++        case ExprKind::Var:
++            if (lv->special) {
++                r.kind = 0;
++            } else {
++                r.kind = 1;
++                r.cell = varCell(lv);
++            }
++            return r;
++        case ExprKind::Index:
++            r.kind = 1;
++            r.cell = cellOf(lv, true);
++            return r;
++        case ExprKind::Field:
++            r.kind = 2;
++            r.field = fieldIndex(eval(lv->kids[0].get()));
++            return r;
++        default:
++            throw AwkError{"assignment to a non-lvalue"};
++    }
++}
++
++Value Interp::readRef(const LRef& r) {
++    if (r.kind == 0) return getVar(r.expr->str);
++    if (r.kind == 1) return readCell(r.cell.get(), r.expr);
++    return getField(r.field);
++}
++
++void Interp::writeRef(const LRef& r, const Value& v) {
++    if (r.kind == 0)
++        setVar(r.expr->str, v);
++    else if (r.kind == 1)
++        writeCell(r.cell.get(), v, r.expr);
++    else
++        setField(r.field, v);
++}
++
+ // ================================================================== fields
+ 
+ void Interp::ensureFields() {
+@@ -852,7 +1095,9 @@
+     switch (split_.mode) {
+         case FieldSplit::Fpat: parts = splitFpat(record_, split_.value); break;
+         case FieldSplit::Widths: parts = splitWidths(record_, split_.widths); break;
+-        case FieldSplit::FS: parts = splitString(record_, split_.value); break;
++        case FieldSplit::FS:
++            parts = splitString(record_, split_.value, nullptr, split_.paragraph);
++            break;
+     }
+     for (size_t i = 0; i < parts.size(); ++i) fields_.push_back(Value::StrNum(parts[i]));
+     fieldsValid_ = true;
+@@ -868,6 +1113,10 @@
+     split_.widths = fieldWidths_;
+     if (fieldMode_ != FieldSplit::Widths)
+         split_.value = toStr(getVar(fieldMode_ == FieldSplit::FS ? "FS" : "FPAT"));
++    // With RS = "" (paragraph mode) newline always separates fields as well,
++    // whatever single-character FS is in use (POSIX).
++    const Value& rs = rs_->val;
++    split_.paragraph = rs.hasStr && rs.str.empty();
+ }
+ 
+ Value Interp::getField(int i) {
+@@ -891,7 +1140,7 @@
+ }
+ 
+ void Interp::rebuildRecord() {
+-    std::string ofs = toStr(getVar("OFS"));
++    const std::string ofs = toStr(ofs_->val);
+     record_.clear();
+     for (size_t i = 0; i < fields_.size(); ++i) {
+         if (i) record_ += ofs;
+@@ -901,14 +1150,19 @@
+ 
+ // ================================================================== conversions
+ 
++// CONVFMT and OFMT are read straight from their cells.  A value that is not a
++// string (a program that assigns CONVFMT = 5) falls back to the default
++// instead of recursing forever through toStr().
+ std::string Interp::toStr(const Value& v) {
+     if (v.hasStr) return v.str;
+-    return numToStr(v.num, toStr(getVar("CONVFMT")));
++    const Value& f = convfmt_->val;
++    return numToStr(v.num, f.hasStr ? f.str : std::string("%.6g"));
+ }
+ 
+ std::string Interp::outStr(const Value& v) {
+     if (v.hasStr) return v.str;
+-    return numToStr(v.num, toStr(getVar("OFMT")));
++    const Value& f = ofmt_->val;
++    return numToStr(v.num, f.hasStr ? f.str : std::string("%.6g"));
+ }
+ 
+ double Interp::toNum(const Value& v) {
+@@ -922,7 +1176,7 @@
+ }
+ 
+ bool Interp::ignoreCase() {
+-    return truth(getVar("IGNORECASE"));
++    return truth(ignorecase_->val);
+ }
+ 
+ int Interp::compare(const Value& a, const Value& b) {
+@@ -944,15 +1198,19 @@
+ 
+ // ================================================================== regexps
+ 
+-const Regex& Interp::compileRegex(const std::string& pat) {
++std::shared_ptr<const Regex> Interp::compileRegex(const std::string& pat) {
+     bool icase = ignoreCase();
+     std::pair<bool, std::string> key(icase, pat);
+-    std::map<std::pair<bool, std::string>, Regex>::iterator it = regexCache_.find(key);
++    std::map<std::pair<bool, std::string>, std::shared_ptr<const Regex> >::iterator it =
++        regexCache_.find(key);
+     if (it != regexCache_.end()) return it->second;
++    // Callers hold a shared_ptr, so emptying the cache never frees a regex
++    // that is still in use.
++    if (regexCache_.size() >= 500) regexCache_.clear();
+     try {
+-        std::pair<std::map<std::pair<bool, std::string>, Regex>::iterator, bool> added =
+-            regexCache_.insert(std::make_pair(key, Regex(pat, icase)));
+-        return added.first->second;
++        std::shared_ptr<const Regex> re(new Regex(pat, icase));
++        regexCache_[key] = re;
++        return re;
+     } catch (const std::runtime_error& e) {
+         throw AwkError{std::string("invalid regexp: ") + e.what() + ": /" + pat + "/"};
+     }
+@@ -960,7 +1218,7 @@
+ 
+ bool Interp::regexTest(const std::string& pat, const std::string& s) {
+     RegexMatch m;
+-    return compileRegex(pat).search(s, 0, m);
++    return compileRegex(pat)->search(s, 0, m);
+ }
+ 
+ std::string Interp::regexArgValue(Expr* e) {
+@@ -968,33 +1226,46 @@
+     return toStr(eval(e));
+ }
+ 
+-std::vector<std::string> Interp::splitString(const std::string& s, const std::string& fs) {
++std::vector<std::string> Interp::splitString(const std::string& s, const std::string& fs,
++                                             std::vector<std::pair<long, std::string> >* seps,
++                                             bool nlSep) {
+     std::vector<std::string> out;
++    if (seps) seps->clear();
+     if (s.empty()) return out;
+ 
+     if (fs == " ") {  // default: runs of blanks, leading/trailing ignored
+         size_t i = 0, n = s.size();
++        auto blank = [&](size_t k) {
++            return s[k] == ' ' || s[k] == '\t' || s[k] == '\n' || s[k] == '\r';
++        };
++        size_t lead = 0;
++        while (lead < n && blank(lead)) ++lead;
++        if (seps && lead > 0) seps->push_back(std::make_pair(0L, s.substr(0, lead)));
++        i = lead;
+         while (i < n) {
+-            while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r')) ++i;
+-            if (i >= n) break;
+             size_t st = i;
+-            while (i < n && !(s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r')) ++i;
++            while (i < n && !blank(i)) ++i;
+             out.push_back(s.substr(st, i - st));
++            size_t gap = i;
++            while (i < n && blank(i)) ++i;
++            if (seps && i > gap) seps->push_back(std::make_pair((long)out.size(), s.substr(gap, i - gap)));
+         }
+         return out;
+     }
+ 
+     if (fs.size() == 1) {  // literal single character
+-        char c = fs[0];
++        const char c = fs[0];
+         size_t st = 0;
+-        for (;;) {
+-            size_t e = s.find(c, st);
+-            if (e == std::string::npos) {
++        for (size_t i = 0;; ++i) {
++            if (i == s.size()) {
+                 out.push_back(s.substr(st));
+                 break;
+             }
+-            out.push_back(s.substr(st, e - st));
+-            st = e + 1;
++            if (s[i] == c || (nlSep && s[i] == '\n')) {
++                out.push_back(s.substr(st, i - st));
++                if (seps) seps->push_back(std::make_pair((long)out.size(), std::string(1, s[i])));
++                st = i + 1;
++            }
+         }
+         return out;
+     }
+@@ -1004,15 +1275,16 @@
+         return out;
+     }
+ 
+-    const Regex& re = compileRegex(fs);
++    std::shared_ptr<const Regex> re = compileRegex(fs);
+     size_t st = 0;
+     for (;;) {
+         RegexMatch m;
+-        if (!re.search(s, st, m) || m.end == m.begin) {
++        if (!re->search(s, st, m) || m.end == m.begin) {
+             out.push_back(s.substr(st));
+             break;
+         }
+         out.push_back(s.substr(st, m.begin - st));
++        if (seps) seps->push_back(std::make_pair((long)out.size(), s.substr(m.begin, m.end - m.begin)));
+         st = m.end;
+     }
+     return out;
+@@ -1030,16 +1302,16 @@
+     std::vector<std::string> out;
+     if (seps) seps->clear();
+     if (s.empty()) return out;
+-    const Regex& re = compileRegex(pat);
++    std::shared_ptr<const Regex> re = compileRegex(pat);
+     const size_t end = s.size();
+     size_t scan = 0;
+     size_t lastEnd = 0;
+     while (scan < end) {
+         RegexMatch m;
+-        bool found = re.search(s, scan, m);
++        bool found = re->search(s, scan, m);
+         if (found && m.begin == scan && m.end == m.begin && !out.empty()) {
+             ++scan;  // an empty match here would stall: retry one char on
+-            found = re.search(s, scan, m);
++            found = re->search(s, scan, m);
+         }
+         if (!found) break;
+         if (seps) seps->push_back(s.substr(lastEnd, m.begin - lastEnd));
+@@ -1102,14 +1374,15 @@
+             }
+         }
+     }
+-    out.append(s, pos, std::string::npos);
++    if (pos < s.size()) out.append(s, pos, std::string::npos);
+     return done;
+ }
+ 
+ int Interp::doSub(const std::string& pat, const std::string& repl, std::string& target,
+                   bool global) {
+     std::string out;
+-    int count = replaceMatches(compileRegex(pat), target, global ? 0 : 1,
++    std::shared_ptr<const Regex> re = compileRegex(pat);
++    int count = replaceMatches(*re, target, global ? 0 : 1,
+                                [&](const RegexMatch& m) { return expandRepl(repl, target, m, false); },
+                                out);
+     target = out;
+@@ -1120,6 +1393,7 @@
+ 
+ Value Interp::eval(Expr* e) {
+     if (!e) return Value::Uninit();
++    stackCheck();
+     switch (e->kind) {
+         case ExprKind::Number:
+             return Value::Num(e->num);
+@@ -1131,18 +1405,20 @@
+             return Value::Num(regexTest(e->str, getRecord()) ? 1.0 : 0.0);
+ 
+         case ExprKind::Var:
+-            return getVar(e->str);
++            if (e->special) return getVar(e->str);
++            return readCell(varCell(e).get(), e);
+ 
+         case ExprKind::Field:
+-            return getField((int)toNum(eval(e->kids[0].get())));
++            return getField(fieldIndex(eval(e->kids[0].get())));
+ 
+         case ExprKind::Index: {
+             // Merely mentioning an element brings it into existence, as in awk.
+-            return readCell(cellOf(e, true), e);
++            CellPtr c = cellOf(e, true);
++            return readCell(c.get(), e);
+         }
+ 
+         case ExprKind::In: {
+-            Cell* c = cellOf(e->arrBase.get(), true);
++            CellPtr c = cellOf(e->arrBase.get(), true);
+             if (c->isScalar) throw AwkError{"attempt to use a scalar value as array"};
+             c->isArray = true;  // `2 in a[1]' makes a[1] an array, as gawk does
+             std::string key = joinKey(e->kids, 0);
+@@ -1176,43 +1452,41 @@
+ 
+         case ExprKind::Assign: {
+             Value v = eval(e->kids[1].get());
+-            if (e->op != T_ASSIGN) {
+-                double a = toNum(getLValue(e->kids[0].get()));
+-                double b = toNum(v);
+-                switch (e->op) {
+-                    case T_ADD_ASSIGN: v = Value::Num(a + b); break;
+-                    case T_SUB_ASSIGN: v = Value::Num(a - b); break;
+-                    case T_MUL_ASSIGN: v = Value::Num(a * b); break;
+-                    case T_DIV_ASSIGN:
+-                        if (b == 0.0) throw AwkError{"division by zero"};
+-                        v = Value::Num(a / b);
+-                        break;
+-                    case T_MOD_ASSIGN:
+-                        if (b == 0.0) throw AwkError{"division by zero in '%=' "};
+-                        v = Value::Num(std::fmod(a, b));
+-                        break;
+-                    case T_POW_ASSIGN: v = Value::Num(std::pow(a, b)); break;
+-                    default: break;
+-                }
++            if (e->op == T_ASSIGN) {
++                assign(e->kids[0].get(), v);
++                return v;
++            }
++            // Compound assignment: resolve the target once, so `a[i++] += 1'
++            // increments i once and updates the element it read.
++            LRef ref = resolveLvalue(e->kids[0].get());
++            double a = toNum(readRef(ref));
++            double b = toNum(v);
++            switch (e->op) {
++                case T_ADD_ASSIGN: v = Value::Num(a + b); break;
++                case T_SUB_ASSIGN: v = Value::Num(a - b); break;
++                case T_MUL_ASSIGN: v = Value::Num(a * b); break;
++                case T_DIV_ASSIGN:
++                    if (b == 0.0) throw AwkError{"division by zero in `/='"};
++                    v = Value::Num(a / b);
++                    break;
++                case T_MOD_ASSIGN:
++                    if (b == 0.0) throw AwkError{"division by zero in `%='"};
++                    v = Value::Num(std::fmod(a, b));
++                    break;
++                case T_POW_ASSIGN: v = Value::Num(std::pow(a, b)); break;
++                default: break;
+             }
+-            assign(e->kids[0].get(), v);
++            writeRef(ref, v);
+             return v;
+         }
+ 
+-        case ExprKind::PreIncr: {
+-            double d = toNum(getLValue(e->kids[0].get()));
+-            d += (e->op == T_INCR) ? 1.0 : -1.0;
+-            Value nv = Value::Num(d);
+-            assign(e->kids[0].get(), nv);
+-            return nv;
+-        }
+-
++        case ExprKind::PreIncr:
+         case ExprKind::PostIncr: {
+-            double d = toNum(getLValue(e->kids[0].get()));
+-            Value old = Value::Num(d);
+-            Value nv = Value::Num(d + ((e->op == T_INCR) ? 1.0 : -1.0));
+-            assign(e->kids[0].get(), nv);
+-            return old;
++            LRef ref = resolveLvalue(e->kids[0].get());
++            const double d = toNum(readRef(ref));
++            const Value nv = Value::Num(d + ((e->op == T_INCR) ? 1.0 : -1.0));
++            writeRef(ref, nv);
++            return e->kind == ExprKind::PreIncr ? nv : Value::Num(d);
+         }
+ 
+         case ExprKind::Getline:
+@@ -1247,7 +1521,7 @@
+                 }
+                 case T_PERCENT: {
+                     double d = toNum(r);
+-                    if (d == 0.0) throw AwkError{"division by zero in '%'"};
++                    if (d == 0.0) throw AwkError{"division by zero in `%'"};
+                     return Value::Num(std::fmod(toNum(l), d));
+                 }
+                 case T_CARET: return Value::Num(std::pow(toNum(l), toNum(r)));
+@@ -1265,25 +1539,23 @@
+     throw AwkError{"bad expression"};
+ }
+ 
+-Value Interp::getLValue(Expr* lv) {
+-    if (!lv || (lv->kind != ExprKind::Var && lv->kind != ExprKind::Field &&
+-                lv->kind != ExprKind::Index))
+-        throw AwkError{"assignment to a non-lvalue"};
+-    return eval(lv);
+-}
+-
+ void Interp::assign(Expr* lv, const Value& v) {
+     if (!lv) throw AwkError{"missing assignment target"};
+     switch (lv->kind) {
+         case ExprKind::Var:
+-            setVar(lv->str, v);
++            if (lv->special)
++                setVar(lv->str, v);
++            else
++                writeCell(varCell(lv).get(), v, lv);
+             return;
+         case ExprKind::Field:
+-            setField((int)toNum(eval(lv->kids[0].get())), v);
++            setField(fieldIndex(eval(lv->kids[0].get())), v);
+             return;
+-        case ExprKind::Index:
+-            writeCell(cellOf(lv, true), v, lv);
++        case ExprKind::Index: {
++            CellPtr c = cellOf(lv, true);
++            writeCell(c.get(), v, lv);
+             return;
++        }
+         default:
+             throw AwkError{"assignment to a non-lvalue"};
+     }
+@@ -1291,122 +1563,113 @@
+ 
+ // ================================================================== statements
+ 
+-void Interp::exec(Stmt* s) {
+-    if (!s) return;
++// Statements report how control leaves them instead of throwing: break,
++// continue, next, nextfile, return and exit come back as a Ctl value that the
++// enclosing loop, function or rule acts on.  This keeps `return' and `next'
++// as cheap as any other statement.
++Ctl Interp::exec(Stmt* s) {
++    if (!s) return Ctl::Normal;
++    stackCheck();
+     switch (s->kind) {
+         case StmtKind::Block:
+-            for (size_t i = 0; i < s->kids.size(); ++i) exec(s->kids[i].get());
+-            return;
++            for (size_t i = 0; i < s->kids.size(); ++i) {
++                Ctl c = exec(s->kids[i].get());
++                if (c != Ctl::Normal) return c;
++            }
++            return Ctl::Normal;
+ 
+         case StmtKind::ExprStmt:
+             eval(s->exprs[0].get());
+-            return;
++            return Ctl::Normal;
+ 
+         case StmtKind::Print:
+             execPrint(s);
+-            return;
++            return Ctl::Normal;
+ 
+         case StmtKind::Printf:
+             execPrintf(s);
+-            return;
++            return Ctl::Normal;
+ 
+         case StmtKind::If:
+-            if (truth(eval(s->exprs[0].get())))
+-                exec(s->kids[0].get());
+-            else if (s->kids.size() > 1)
+-                exec(s->kids[1].get());
+-            return;
++            if (truth(eval(s->exprs[0].get()))) return exec(s->kids[0].get());
++            if (s->kids.size() > 1) return exec(s->kids[1].get());
++            return Ctl::Normal;
+ 
+         case StmtKind::While:
+             while (truth(eval(s->exprs[0].get()))) {
+-                try {
+-                    exec(s->kids[0].get());
+-                } catch (BreakStmt&) {
+-                    break;
+-                } catch (ContinueStmt&) {
+-                }
++                Ctl c = exec(s->kids[0].get());
++                if (c == Ctl::Break) break;
++                if (c != Ctl::Normal && c != Ctl::Continue) return c;
+             }
+-            return;
++            return Ctl::Normal;
+ 
+         case StmtKind::DoWhile:
+             for (;;) {
+-                try {
+-                    exec(s->kids[0].get());
+-                } catch (BreakStmt&) {
+-                    break;
+-                } catch (ContinueStmt&) {
+-                }
++                Ctl c = exec(s->kids[0].get());
++                if (c == Ctl::Break) break;
++                if (c != Ctl::Normal && c != Ctl::Continue) return c;
+                 if (!truth(eval(s->exprs[0].get()))) break;
+             }
+-            return;
++            return Ctl::Normal;
+ 
+         case StmtKind::For:
+             if (s->exprs[0]) eval(s->exprs[0].get());
+             for (;;) {
+                 if (s->exprs[1] && !truth(eval(s->exprs[1].get()))) break;
+-                try {
+-                    exec(s->kids[0].get());
+-                } catch (BreakStmt&) {
+-                    break;
+-                } catch (ContinueStmt&) {
+-                }
++                Ctl c = exec(s->kids[0].get());
++                if (c == Ctl::Break) break;
++                if (c != Ctl::Normal && c != Ctl::Continue) return c;
+                 if (s->exprs[2]) eval(s->exprs[2].get());
+             }
+-            return;
++            return Ctl::Normal;
+ 
+         case StmtKind::ForIn: {
+-            Cell* arr = cellOf(s->arrExpr.get(), true);
++            // Holding the array by shared_ptr lets the body delete whatever
++            // contains it (or the array itself) without pulling it out from
++            // under the loop.
++            CellPtr arr = cellOf(s->arrExpr.get(), true);
+             if (arr->isScalar) throw AwkError{"attempt to use a scalar value as array"};
+             arr->isArray = true;  // iterating a fresh cell makes it an array
+-            // Hold the array so the body may delete what contains it.
+-            std::shared_ptr<Cell> keep = holderOf(s->arrExpr.get());
+             std::vector<std::string> keys;
+             keys.reserve(arr->arr.size());
+-            for (std::map<std::string, std::shared_ptr<Cell> >::iterator it = arr->arr.begin();
++            for (std::map<std::string, CellPtr>::iterator it = arr->arr.begin();
+                  it != arr->arr.end(); ++it)
+                 keys.push_back(it->first);
+             for (size_t i = 0; i < keys.size(); ++i) {
+-                if (!arr->arr.count(keys[i])) continue;
+-                setVar(s->name, Value::Str(keys[i]));
+-                try {
+-                    exec(s->kids[0].get());
+-                } catch (BreakStmt&) {
+-                    break;
+-                } catch (ContinueStmt&) {
+-                }
++                if (!arr->arr.count(keys[i])) continue;  // deleted by the body
++                assign(s->exprs[0].get(), Value::Str(keys[i]));
++                Ctl c = exec(s->kids[0].get());
++                if (c == Ctl::Break) break;
++                if (c != Ctl::Normal && c != Ctl::Continue) return c;
+             }
+-            (void)keep;
+-            return;
++            return Ctl::Normal;
+         }
+ 
+         case StmtKind::Break:
+-            throw BreakStmt();
++            return Ctl::Break;
+ 
+         case StmtKind::Continue:
+-            throw ContinueStmt();
++            return Ctl::Continue;
+ 
+         case StmtKind::Next:
+-            throw NextStmt();
++            return Ctl::Next;
+ 
+         case StmtKind::NextFile:
+-            throw NextFileStmt();
++            return Ctl::NextFile;
+ 
+-        case StmtKind::Exit: {
+-            int code = 0;
+-            if (!s->exprs.empty()) code = (int)toNum(eval(s->exprs[0].get()));
+-            throw ExitStmt{code, !s->exprs.empty()};
+-        }
+-
+-        case StmtKind::Return: {
+-            ReturnStmt r;
+-            if (!s->exprs.empty()) r.v = eval(s->exprs[0].get());
+-            throw r;
+-        }
++        case StmtKind::Exit:
++            // A bare `exit' keeps the status an earlier `exit n' set.
++            if (!s->exprs.empty()) exitCode_ = (int)toNum(eval(s->exprs[0].get()));
++            return Ctl::Exit;
++
++        case StmtKind::Return:
++            retVal_ = s->exprs.empty() ? Value::Uninit() : eval(s->exprs[0].get());
++            return Ctl::Return;
+ 
+         case StmtKind::DeleteAll: {
+-            Cell* c = arrayFor(s->name);
++            CellPtr c = cellOf(s->arrExpr.get(), true);
+             c->arr.clear();
+-            return;
++            return Ctl::Normal;
+         }
+ 
+         case StmtKind::Delete: {
+@@ -1414,13 +1677,14 @@
+             if (!t || t->kind != ExprKind::Index)
+                 throw AwkError{"delete: expected an array element"};
+             // Deleting never creates the sub-array it names.
+-            Cell* base = deleteBase(t->kids[0].get());
+-            if (!base) return;
++            CellPtr base = deleteBase(t->kids[0].get());
++            if (!base) return Ctl::Normal;
++            const std::string key = joinKey(t->kids, 1);
+             if (base->isScalar)
+                 throw AwkError{"attempt to use scalar `" + cellLabel(t->kids[0].get()) +
+                                "' as an array"};
+-            base->arr.erase(joinKey(t->kids, 1));
+-            return;
++            base->arr.erase(key);
++            return Ctl::Normal;
+         }
+ 
+         case StmtKind::Switch: {
+@@ -1444,13 +1708,17 @@
+                 }
+             }
+             if (start == s->kids.size()) start = fallback;
+-            try {  // fall through from the matching case until 'break'
+-                for (size_t i = start; i < s->kids.size(); ++i) exec(s->kids[i].get());
+-            } catch (BreakStmt&) {
++            // Fall through from the matching case until `break'.  `continue'
++            // belongs to an enclosing loop, so it passes through.
++            for (size_t i = start; i < s->kids.size(); ++i) {
++                Ctl c = exec(s->kids[i].get());
++                if (c == Ctl::Break) break;
++                if (c != Ctl::Normal) return c;
+             }
+-            return;
++            return Ctl::Normal;
+         }
+     }
++    return Ctl::Normal;
+ }
+ 
+ // ================================================================== functions
+@@ -1462,17 +1730,20 @@
+         throw AwkError{"calling undefined function '" + name + "'"};
+     }
+     const Function& fn = fit->second;
++    if (args.size() > fn.params.size())  // gawk warns and drops the extras
++        diag("warning: function `" + name + "' called with more arguments than declared");
+ 
+     // Resolve arguments in the caller's frame first.
+     std::vector<Value> values(args.size());
+-    std::vector<Cell*> refs(args.size(), static_cast<Cell*>(nullptr));
++    std::vector<CellPtr> refs(args.size());
+     for (size_t i = 0; i < args.size(); ++i) {
+         bool wantArray = (i < fn.params.size()) && fn.arrayParams[i];
+         if (args[i]->kind == ExprKind::Var || args[i]->kind == ExprKind::Index) {
+             // An array argument is passed by reference, and so is a bare name
+             // the function uses as an array -- that is how `f(x)' can turn x
+-            // into an array here.
+-            Cell* c = wantArray ? cellOf(args[i].get(), true) : peekCell(args[i].get());
++            // into an array here.  The reference is a shared_ptr, so the
++            // function can delete the array that holds it without harm.
++            CellPtr c = wantArray ? cellOf(args[i].get(), true) : peekCell(args[i].get());
+             if (c && (c->isArray || wantArray)) {
+                 if (c->isScalar)
+                     throw AwkError{"attempt to use scalar parameter `" +
+@@ -1493,53 +1764,57 @@
+ // to pass values[i] by value.  asort()'s comparator calls this directly, which
+ // is how it sees the indices and values being compared.
+ Value Interp::invokeFunction(const Function& fn, const std::vector<Value>& values,
+-                             const std::vector<Cell*>& refs) {
+-    std::vector<Cell*> savedFrame;
+-    std::vector<std::string> savedNames;
+-    std::vector<std::shared_ptr<Cell> > savedOwned;
+-    savedFrame.swap(frame_);
+-    savedNames.swap(frameNames_);
+-    savedOwned.swap(frameOwned_);
+-
+-    std::vector<std::shared_ptr<Cell> > owned;
++                             const std::vector<CellPtr>& refs) {
++    stackCheck();
++    std::vector<CellPtr> frame;
++    frame.reserve(fn.params.size());
+     for (size_t i = 0; i < fn.params.size(); ++i) {
+-        Cell* c = nullptr;
+-        if (i < values.size() && refs[i] != nullptr) {
+-            c = refs[i];
+-            c->isArray = true;
+-        } else {
+-            std::shared_ptr<Cell> cell(new Cell());
+-            // A parameter bound to an untyped value stays untyped; anything
+-            // else arrives as a real scalar.
+-            if (i < values.size() && !isNullValue(values[i])) {
+-                cell->val = values[i];
+-                cell->isScalar = true;
+-                cell->fresh = false;
+-            }
+-            c = cell.get();
+-            owned.push_back(cell);
++        if (i < refs.size() && refs[i]) {
++            refs[i]->isArray = true;
++            frame.push_back(refs[i]);
++            continue;
+         }
+-        frame_.push_back(c);
+-        frameNames_.push_back(fn.params[i]);
++        CellPtr cell(new Cell());
++        // A parameter bound to an untyped value stays untyped; anything
++        // else arrives as a real scalar.
++        if (i < values.size() && !isNullValue(values[i])) {
++            cell->val = values[i];
++            cell->isScalar = true;
++            cell->fresh = false;
++        }
++        frame.push_back(std::move(cell));
++    }
++
++    // Swap the callee's frame in, and back out however the body ends.
++    struct FrameSwap {
++        Interp& in;
++        std::vector<CellPtr> savedFrame;
++        std::vector<std::string> savedNames;
++        FrameSwap(Interp& i, std::vector<CellPtr>& f, const std::vector<std::string>& names)
++            : in(i) {
++            savedFrame.swap(in.frame_);
++            savedNames.swap(in.frameNames_);
++            in.frame_.swap(f);
++            in.frameNames_ = names;
++        }
++        ~FrameSwap() {
++            in.frame_.swap(savedFrame);
++            in.frameNames_.swap(savedNames);
++        }
++    } swapIn(*this, frame, fn.params);
++
++    switch (exec(fn.body.get())) {
++        case Ctl::Normal: return Value::Uninit();
++        case Ctl::Return: return retVal_;
++        // The rest have to get back out through the expression that made the
++        // call, so they travel as exceptions from here.
++        case Ctl::Next: throw NextStmt();
++        case Ctl::NextFile: throw NextFileStmt();
++        case Ctl::Exit: throw ExitStmt();
++        case Ctl::Break: throw AwkError{"`break' is not allowed outside a loop"};
++        case Ctl::Continue: throw AwkError{"`continue' is not allowed outside a loop"};
+     }
+-    frameOwned_ = std::move(owned);
+-
+-    Value result;
+-    std::exception_ptr pending;
+-    try {
+-        exec(fn.body.get());
+-    } catch (ReturnStmt& r) {
+-        result = r.v;
+-    } catch (...) {
+-        pending = std::current_exception();
+-    }
+-
+-    frame_.swap(savedFrame);
+-    frameNames_.swap(savedNames);
+-    frameOwned_.swap(savedOwned);
+-
+-    if (pending) std::rethrow_exception(pending);
+-    return result;
++    return Value::Uninit();
+ }
+ 
+ // ================================================================== sorting
+@@ -1552,11 +1827,11 @@
+ 
+ // A builtin argument that must be an array, and must not already hold a
+ // scalar; the cell is created and marked as an array.
+-Cell* Interp::arrayArg(Expr* e, const std::string& msg) {
++CellPtr Interp::arrayArg(Expr* e, const std::string& msg) {
+     if (e->kind != ExprKind::Var && e->kind != ExprKind::Index) throw AwkError{msg};
+-    Cell* seen = peekCell(e);
+-    if (seen && seen->isScalar) throw AwkError{msg};
+-    Cell* c = cellOf(e, true);
++    // Resolved once: the subscripts of `a[i++]' must be evaluated only once.
++    CellPtr c = (e->kind == ExprKind::Var) ? varCell(e) : cellOf(e, true);
++    if (c->isScalar) throw AwkError{msg};
+     c->isArray = true;
+     return c;
+ }
+@@ -1587,17 +1862,17 @@
+ // arrives by reference, exactly as gawk hands it over.
+ Value Interp::callSortCompare(const std::string& name, const SortItem& a, const SortItem& b) {
+     std::vector<Value> values(4);
+-    std::vector<Cell*> refs(4, static_cast<Cell*>(nullptr));
++    std::vector<CellPtr> refs(4);
+     values[0] = Value::Str(a.key);
+     values[1] = a.cell->val;
+     values[2] = Value::Str(b.key);
+     values[3] = b.cell->val;
+     if (a.cell->isArray) {
+-        refs[1] = a.cell.get();
++        refs[1] = a.cell;
+         values[1] = Value::Uninit();
+     }
+     if (b.cell->isArray) {
+-        refs[3] = b.cell.get();
++        refs[3] = b.cell;
+         values[3] = Value::Uninit();
+     }
+     return invokeFunction(prog_->funcs.find(name)->second, values, refs);
+@@ -1611,9 +1886,10 @@
+ 
+     // The source has to be an array; without a destination it is sorted in
+     // place, keeping the very subarrays it already holds.
+-    Cell* src = arrayArg(args[0].get(), name + ": first argument is not an array");
+-    Cell* dst = (n >= 2) ? arrayArg(args[1].get(), name + ": second argument is not an array")
+-                         : src;
++    // Held by shared_ptr: a user comparison function may delete either one.
++    CellPtr src = arrayArg(args[0].get(), name + ": first argument is not an array");
++    CellPtr dst = (n >= 2) ? arrayArg(args[1].get(), name + ": second argument is not an array")
++                           : src;
+ 
+     // How to sort: a predefined order ("@val_type_asc", ...), a user function,
+     // or nothing at all for the default.
+@@ -1655,7 +1931,7 @@
+ 
+     std::vector<SortItem> items;
+     items.reserve(src->arr.size());
+-    for (std::map<std::string, std::shared_ptr<Cell> >::const_iterator it = src->arr.begin();
++    for (std::map<std::string, CellPtr>::const_iterator it = src->arr.begin();
+          it != src->arr.end(); ++it) {
+         SortItem item;
+         item.key = it->first;
+@@ -1690,9 +1966,9 @@
+         if (n != 1) throw AwkError{"isarray: called with " + std::to_string(n) + " arguments"};
+         // Naming an element creates it, as in gawk; a plain variable stays
+         // untouched so it can still become an array later.
+-        Cell* c = (args[0]->kind == ExprKind::Index)
+-                      ? cellOf(args[0].get(), true)
+-                      : (args[0]->kind == ExprKind::Var ? findCell(args[0]->str) : nullptr);
++        CellPtr c = (args[0]->kind == ExprKind::Index)
++                        ? cellOf(args[0].get(), true)
++                        : (args[0]->kind == ExprKind::Var ? peekCell(args[0].get()) : CellPtr());
+         return Value::Num(c && c->isArray ? 1.0 : 0.0);
+     }
+ 
+@@ -1700,11 +1976,11 @@
+         if (n != 1) throw AwkError{"typeof: called with " + std::to_string(n) + " arguments"};
+         // Names and elements are inspected in place; anything else is just a
+         // value.  A cell never read or assigned has no type yet.
+-        Cell* c = nullptr;
++        CellPtr c;
+         if (args[0]->kind == ExprKind::Var && args[0]->str == "NF")
+             return Value::Str("number");  // NF is computed, not stored
+         if (args[0]->kind == ExprKind::Var)
+-            c = cellFor(args[0]->str);
++            c = varCell(args[0].get());
+         else if (args[0]->kind == ExprKind::Index)
+             c = cellOf(args[0].get(), true);
+         if (c) {
+@@ -1720,7 +1996,7 @@
+         if (args[0]->kind == ExprKind::Index) {
+             // An element only mentioned in length() keeps its untyped state,
+             // so `length(a[1])' may be followed by `a[1][2] = ...' as in gawk.
+-            Cell* c = cellOf(args[0].get(), false);
++            CellPtr c = cellOf(args[0].get(), false);
+             if (c->isArray) return Value::Num((double)c->arr.size());
+             if (c->fresh) return Value::Num(0.0);
+             c->isScalar = true;
+@@ -1728,7 +2004,7 @@
+             return Value::Num((double)toStr(c->val).size());
+         }
+         if (args[0]->kind == ExprKind::Var) {
+-            Cell* c = findCell(args[0]->str);
++            CellPtr c = peekCell(args[0].get());
+             if (c && c->isArray) return Value::Num((double)c->arr.size());
+         }
+         return Value::Num((double)toStr(eval(args[0].get())).size());
+@@ -1764,19 +2040,31 @@
+         return Value::Num(p == std::string::npos ? 0.0 : (double)(p + 1));
+     }
+ 
++    // split(s, a [, fs [, seps]]): seps receives the separators, seps[i]
++    // being the text between a[i] and a[i+1] (with the default FS, leading
++    // and trailing whitespace go to seps[0] and seps[n]).
+     if (name == "split") {
+         if (n < 2) throw AwkError{"split: not enough arguments"};
+-        if (args[1]->kind != ExprKind::Var && args[1]->kind != ExprKind::Index)
+-            throw AwkError{"split: second argument must be an array"};
++        if (n > 4) throw AwkError{"split: called with " + std::to_string(n) + " arguments"};
+         std::string s = toStr(eval(args[0].get()));
++        CellPtr c = arrayArg(args[1].get(), "split: second argument is not an array");
+         std::string fs = n > 2 ? regexArgValue(args[2].get()) : toStr(getVar("FS"));
+-        Cell* c = cellOf(args[1].get(), true);
+-        if (c->isScalar) throw AwkError{"split: attempt to use a scalar value as array"};
+-        c->isArray = true;
++        CellPtr sepArr;
++        if (n > 3) {
++            sepArr = arrayArg(args[3].get(), "split: fourth argument is not an array");
++            if (sepArr == c)
++                throw AwkError{"split: cannot use the same array for second and fourth args"};
++        }
++        std::vector<std::pair<long, std::string> > seps;
++        std::vector<std::string> parts = splitString(s, fs, sepArr ? &seps : nullptr);
+         c->arr.clear();
+-        std::vector<std::string> parts = splitString(s, fs);
+         for (size_t i = 0; i < parts.size(); ++i)
+             setElem(c->arr, std::to_string(i + 1), Value::StrNum(parts[i]));
++        if (sepArr) {
++            sepArr->arr.clear();
++            for (size_t i = 0; i < seps.size(); ++i)
++                setElem(sepArr->arr, std::to_string(seps[i].first), Value::StrNum(seps[i].second));
++        }
+         return Value::Num((double)parts.size());
+     }
+ 
+@@ -1788,8 +2076,8 @@
+         std::string pat = n > 2 ? regexArgValue(args[2].get()) : toStr(getVar("FPAT"));
+         if (n > 2 && pat.empty())
+             throw AwkError{"patsplit: third argument must be non-null"};
+-        Cell* c = arrayArg(args[1].get(), "patsplit: second argument is not an array");
+-        Cell* seps = nullptr;
++        CellPtr c = arrayArg(args[1].get(), "patsplit: second argument is not an array");
++        CellPtr seps;
+         if (n > 3) {
+             seps = arrayArg(args[3].get(), "patsplit: fourth argument is not an array");
+             if (seps == c)
+@@ -1819,23 +2107,46 @@
+         std::string repl = toStr(eval(args[1].get()));
+         bool global = (name == "gsub");
+         if (n > 2) {
+-            std::string target = toStr(getLValue(args[2].get()));
++            // The target is resolved once: `sub(/x/, "y", a[i++])' must
++            // increment i once and change the element it read.
++            LRef ref = resolveLvalue(args[2].get());
++            std::string target = toStr(readRef(ref));
+             int count = doSub(pat, repl, target, global);
+-            assign(args[2].get(), Value::Str(target));
++            if (count > 0) writeRef(ref, Value::Str(target));
+             return Value::Num((double)count);
+         }
+         std::string target = getRecord();
+         int count = doSub(pat, repl, target, global);
+-        setRecord(target);
++        if (count > 0) setRecord(target);
+         return Value::Num((double)count);
+     }
+ 
+     if (name == "match") {
+         if (n < 2) throw AwkError{"match: not enough arguments"};
++        if (n > 3) throw AwkError{"match: called with " + std::to_string(n) + " arguments"};
+         std::string s = toStr(eval(args[0].get()));
+         std::string pat = regexArgValue(args[1].get());
++        // match(s, re, arr): arr[0] is the whole match and arr[k] group k,
++        // with arr[k, "start"] and arr[k, "length"] for each of them.
++        CellPtr arr;
++        if (n > 2) {
++            arr = arrayArg(args[2].get(), "match: third argument is not an array");
++            arr->arr.clear();
++        }
+         RegexMatch m;
+-        if (compileRegex(pat).search(s, 0, m)) {
++        if (compileRegex(pat)->search(s, 0, m, arr != nullptr)) {
++            if (arr) {
++                const std::string sub = subsep();
++                const int groups = (int)(m.caps.size() / 2);
++                for (int g = 0; g < groups; ++g) {
++                    if (!m.matched(g)) continue;
++                    const std::string k = std::to_string(g);
++                    const long b = m.caps[(size_t)2 * g], e = m.caps[(size_t)2 * g + 1];
++                    setElem(arr->arr, k, Value::StrNum(s.substr((size_t)b, (size_t)(e - b))));
++                    setElem(arr->arr, k + sub + "start", Value::Num((double)(b + 1)));
++                    setElem(arr->arr, k + sub + "length", Value::Num((double)(e - b)));
++                }
++            }
+             setVar("RSTART", Value::Num((double)(m.begin + 1)));
+             setVar("RLENGTH", Value::Num((double)(m.end - m.begin)));
+             return Value::Num((double)(m.begin + 1));
+@@ -1855,7 +2166,8 @@
+         bool global = !how.empty() && (how[0] == 'g' || how[0] == 'G');
+         long long which = global ? 0 : std::max(1LL, std::atoll(how.c_str()));
+         std::string out;
+-        replaceMatches(compileRegex(pat), target, which,
++        std::shared_ptr<const Regex> re = compileRegex(pat);
++        replaceMatches(*re, target, which,
+                        [&](const RegexMatch& m) { return expandRepl(repl, target, m, true); }, out);
+         return Value::Str(out);
+     }
+@@ -1902,51 +2214,56 @@
+ 
+     if (name == "system") {
+         std::string cmd = n > 0 ? toStr(eval(args[0].get())) : std::string();
+-        std::fflush(stdout);
+-        int st = std::system(cmd.c_str());
+-        return Value::Num((double)st);
++        // Everything written so far -- files and pipes too -- must reach
++        // its destination before the command runs, or `print > "f";
++        // system("cat f")' sees an empty file.  system("") just flushes.
++        flushAll();
++        if (cmd.empty()) return Value::Num(0.0);
++        return Value::Num((double)runSystem(cmd));
+     }
+ 
+     if (name == "close") {
+         std::string target = n > 0 ? toStr(eval(args[0].get())) : std::string();
++        // 0 for a file; for a command, its exit status, as with system().
+         int rc = -1;
+-        std::map<std::string, std::unique_ptr<std::ofstream> >::iterator of =
+-            outFiles_.find(target);
++        std::map<std::string, std::FILE*>::iterator of = outFiles_.find(target);
+         if (of != outFiles_.end()) {
+-            of->second->close();
++            rc = (std::fclose(of->second) == 0) ? 0 : -1;
+             outFiles_.erase(of);
+-            rc = 0;
+         }
+         std::map<std::string, std::FILE*>::iterator op = outPipes_.find(target);
+         if (op != outPipes_.end()) {
+-            AWK_PCLOSE(op->second);
++            rc = closePipe(op->second);
+             outPipes_.erase(op);
+-            rc = 0;
+         }
+-        std::map<std::string, std::shared_ptr<Reader> >::iterator inf = inFiles_.find(target);
++        std::map<std::string, ReaderPtr>::iterator inf = inFiles_.find(target);
+         if (inf != inFiles_.end()) {
+-            inFiles_.erase(inf);
++            Reader& r = *inf->second;
+             rc = 0;
++            if (r.pipe) {
++                r.status = closePipe(r.pipe);
++                r.pipe = nullptr;
++                r.fd = -1;
++            }
++            if (inf->second != stdin_) rc = r.status;
++            inFiles_.erase(inf);
+         }
++        if (rc == -1 && (target == "/dev/stdout" || target == "/dev/stderr")) rc = 0;
+         return Value::Num((double)rc);
+     }
+ 
+     if (name == "fflush") {
+         if (n > 0) {
+             std::string target = toStr(eval(args[0].get()));
+-            std::map<std::string, std::unique_ptr<std::ofstream> >::iterator of =
+-                outFiles_.find(target);
+-            if (of != outFiles_.end()) {
+-                of->second->flush();
+-                return Value::Num(0.0);
+-            }
++            if (target == "/dev/stdout") return Value::Num(std::fflush(stdout) == 0 ? 0.0 : -1.0);
++            if (target == "/dev/stderr") return Value::Num(std::fflush(stderr) == 0 ? 0.0 : -1.0);
++            std::map<std::string, std::FILE*>::iterator of = outFiles_.find(target);
++            if (of != outFiles_.end()) return Value::Num(std::fflush(of->second) == 0 ? 0.0 : -1.0);
++            std::map<std::string, std::FILE*>::iterator op = outPipes_.find(target);
++            if (op != outPipes_.end()) return Value::Num(std::fflush(op->second) == 0 ? 0.0 : -1.0);
+             return Value::Num(-1.0);
+         }
+-        std::fflush(stdout);
+-        for (std::map<std::string, std::unique_ptr<std::ofstream> >::iterator it =
+-                 outFiles_.begin();
+-             it != outFiles_.end(); ++it)
+-            it->second->flush();
++        flushAll();
+         return Value::Num(0.0);
+     }
+ 
+@@ -2028,30 +2345,51 @@
+     }
+ 
+     std::string source = toStr(eval(e->kids[1].get()));
+-    Reader* r = nullptr;
+-    std::map<std::string, std::shared_ptr<Reader> >::iterator it = inFiles_.find(source);
++    std::map<std::string, ReaderPtr>::iterator it = inFiles_.find(source);
+     if (it == inFiles_.end()) {
+-        std::shared_ptr<Reader> rd(new Reader());
++        ReaderPtr rd;
+         if (e->getlineKind == 1) {
+-            std::string err;
+-            if (!readWholeFile(source, rd->data, &err)) {
+-                setVar("ERRNO", Value::Str(err));
+-                return Value::Num(-1.0);
++            if (source == "-" || source == "/dev/stdin") {
++                rd = stdinReader();
++            } else {
++                std::string err;
++                bool isDir = false;
++                const int fd = openReadFd(source, err, isDir);
++                if (fd < 0) {
++                    setVar("ERRNO", Value::Str(isDir ? std::string("Is a directory") : err));
++                    return Value::Num(-1.0);
++                }
++                rd.reset(new Reader());
++                rd->fd = fd;
++                rd->ownsFd = true;
+             }
+         } else {
+-            std::fflush(stdout);
+-            std::FILE* p = AWK_POPEN(source.c_str(), "r");
+-            if (!p) return Value::Num(-1.0);
+-            char buf[4096];
+-            size_t got;
+-            while ((got = std::fread(buf, 1, sizeof buf, p)) > 0) rd->data.append(buf, got);
+-            AWK_PCLOSE(p);
++            flushAll();  // the command's output must follow ours
++            std::FILE* p = openPipe(source, false);
++            if (!p) {
++                setVar("ERRNO", Value::Str(std::strerror(errno)));
++                return Value::Num(-1.0);
++            }
++            rd.reset(new Reader());
++            rd->pipe = p;
++#if defined(_WIN32)
++            rd->fd = _fileno(p);
++#else
++            rd->fd = fileno(p);
++#endif
+         }
+         it = inFiles_.insert(std::make_pair(source, rd)).first;
+     }
+-    r = it->second.get();
++    ReaderPtr r = it->second;  // held: the assignment below could close it
+ 
+     if (!readRecord(*r, rec)) return Value::Num(0.0);
++    // `cmd | getline' counts as reading a record (NR, not FNR); getline from
++    // a file does not.
++    if (e->getlineKind == 2) {
++        nr_->val = Value::Num(toNum(nr_->val) + 1.0);
++        nr_->isScalar = true;
++        nr_->fresh = false;
++    }
+     if (e->kids[0])
+         assign(e->kids[0].get(), Value::StrNum(rec));
+     else
+@@ -2061,34 +2399,52 @@
+ 
+ // ================================================================== output
+ 
++void Interp::flushAll() {
++    std::fflush(stdout);
++    std::fflush(stderr);
++    for (std::map<std::string, std::FILE*>::iterator it = outFiles_.begin(); it != outFiles_.end();
++         ++it)
++        std::fflush(it->second);
++    for (std::map<std::string, std::FILE*>::iterator it = outPipes_.begin(); it != outPipes_.end();
++         ++it)
++        std::fflush(it->second);
++}
++
+ void Interp::writeOut(const std::string& s, int redir, const std::string& target) {
+-    if (redir == 0) {
+-        if (!s.empty()) std::fwrite(s.data(), 1, s.size(), stdout);
+-        return;
+-    }
+-    if (redir == T_GT || redir == T_APPEND) {
+-        std::map<std::string, std::unique_ptr<std::ofstream> >::iterator it =
+-            outFiles_.find(target);
++    std::FILE* f = nullptr;
++    std::string what = "standard output";
++    if (redir == 0 || ((redir == T_GT || redir == T_APPEND) && target == "/dev/stdout")) {
++        f = stdout;
++    } else if ((redir == T_GT || redir == T_APPEND) && target == "/dev/stderr") {
++        f = stderr;  // these two name the real streams on every platform
++        what = "standard error";
++    } else if (redir == T_GT || redir == T_APPEND) {
++        std::map<std::string, std::FILE*>::iterator it = outFiles_.find(target);
+         if (it == outFiles_.end()) {
+-            std::ios::openmode mode = std::ios::out | std::ios::binary;
+-            mode |= (redir == T_APPEND) ? std::ios::app : std::ios::trunc;
+-            std::unique_ptr<std::ofstream> os(new std::ofstream(target.c_str(), mode));
+-            if (!os->good()) throw AwkError{"cannot open file '" + target + "' for output"};
+-            it = outFiles_.insert(std::make_pair(target, std::move(os))).first;
+-        }
+-        it->second->write(s.data(), (std::streamsize)s.size());
+-        return;
+-    }
+-    // pipe
+-    std::map<std::string, std::FILE*>::iterator it = outPipes_.find(target);
+-    if (it == outPipes_.end()) {
+-        std::fflush(stdout);
+-        std::FILE* p = AWK_POPEN(target.c_str(), "w");
+-        if (!p) throw AwkError{"cannot open pipe '" + target + "' for output"};
+-        it = outPipes_.insert(std::make_pair(target, p)).first;
+-    }
+-    std::fwrite(s.data(), 1, s.size(), it->second);
+-    std::fflush(it->second);
++            std::FILE* nf = openFile(target, redir == T_APPEND ? "ab" : "wb");
++            if (!nf)
++                throw AwkError{"can't redirect to `" + target + "': " + std::strerror(errno)};
++            it = outFiles_.insert(std::make_pair(target, nf)).first;
++        }
++        f = it->second;
++        what = "`" + target + "'";
++    } else {  // pipe
++        std::map<std::string, std::FILE*>::iterator it = outPipes_.find(target);
++        if (it == outPipes_.end()) {
++            flushAll();
++            std::FILE* p = openPipe(target, true);
++            if (!p) throw AwkError{"can't open pipe `" + target + "' for output"};
++            it = outPipes_.insert(std::make_pair(target, p)).first;
++        }
++        f = it->second;
++        what = "pipe `" + target + "'";
++    }
++    if (s.empty()) return;
++    if (std::fwrite(s.data(), 1, s.size(), f) != s.size())
++        throw AwkError{"write failure on " + what};
++    // A pipe is flushed so the command sees each line as it is printed;
++    // stderr is unbuffered anyway.
++    if (redir == T_PIPE) std::fflush(f);
+ }
+ 
+ void Interp::execPrint(Stmt* s) {
+@@ -2096,13 +2452,13 @@
+     if (s->exprs.empty()) {
+         out = getRecord();
+     } else {
+-        std::string ofs = toStr(getVar("OFS"));
++        const std::string ofs = toStr(ofs_->val);
+         for (size_t i = 0; i < s->exprs.size(); ++i) {
+             if (i) out += ofs;
+             out += outStr(eval(s->exprs[i].get()));
+         }
+     }
+-    out += toStr(getVar("ORS"));
++    out += toStr(ors_->val);
+     std::string target;
+     if (s->target) target = toStr(eval(s->target.get()));
+     writeOut(out, s->redir, target);
+@@ -2115,14 +2471,36 @@
+     writeOut(out, s->redir, target);
+ }
+ 
++namespace {
++
++// Pads `s' to `width' with spaces, on the left unless `left' is set.  Used
++// for %s and %c, which are formatted here rather than by snprintf so a
++// string with NUL bytes in it prints whole.
++std::string padField(std::string s, long width, bool left) {
++    if (width > 0 && (size_t)width > s.size()) {
++        std::string pad((size_t)width - s.size(), ' ');
++        s = left ? s + pad : pad + s;
++    }
++    return s;
++}
++
++}  // namespace
++
+ std::string Interp::formatPrintf(const std::vector<ExprPtr>& exprs) {
+     if (exprs.empty()) throw AwkError{"printf: no arguments"};
+-    std::string fmt = toStr(eval(exprs[0].get()));
++    const std::string fmt = toStr(eval(exprs[0].get()));
+     std::vector<Value> args;
+     for (size_t i = 1; i < exprs.size(); ++i) args.push_back(eval(exprs[i].get()));
+ 
+-    std::string out;
+     size_t ai = 0;
++    // gawk stops with a fatal error when the arguments run out.
++    auto nextArg = [&]() -> const Value& {
++        if (ai >= args.size())
++            throw AwkError{"not enough arguments to satisfy format string `" + fmt + "'"};
++        return args[ai++];
++    };
++
++    std::string out;
+     size_t i = 0;
+     while (i < fmt.size()) {
+         char c = fmt[i];
+@@ -2131,70 +2509,170 @@
+             ++i;
+             continue;
+         }
+-        if (i + 1 < fmt.size() && fmt[i + 1] == '%') {
+-            out.push_back('%');
+-            i += 2;
+-            continue;
+-        }
+         size_t j = i + 1;
+-        std::string spec("%");
+-        while (j < fmt.size() && fmt[j] && std::strchr("-+ #0'", fmt[j])) spec.push_back(fmt[j++]);
++        // Flags.  `'' (thousands grouping) does nothing in the C locale and
++        // makes the Microsoft runtime abort, so it is accepted and dropped.
++        std::string flags;
++        while (j < fmt.size() && std::strchr("-+ #0'", fmt[j]) && fmt[j] != '\0') {
++            if (fmt[j] != '\'') flags.push_back(fmt[j]);
++            ++j;
++        }
++        long width = -1;
+         if (j < fmt.size() && fmt[j] == '*') {
+-            if (ai >= args.size()) throw AwkError{"printf: not enough arguments"};
+-            spec += std::to_string((long long)toNum(args[ai++]));
++            double w = toNum(nextArg());
+             ++j;
+-        } else {
+-            while (j < fmt.size() && std::isdigit((unsigned char)fmt[j])) spec.push_back(fmt[j++]);
++            if (w < 0) {  // a negative `*' width means left-justify
++                flags.push_back('-');
++                w = -w;
++            }
++            width = (long)std::min(w, 1e6);
++        } else if (j < fmt.size() && std::isdigit((unsigned char)fmt[j])) {
++            width = 0;
++            while (j < fmt.size() && std::isdigit((unsigned char)fmt[j]))
++                width = std::min(width * 10 + (fmt[j++] - '0'), 1000000L);
+         }
++        long prec = -1;
+         if (j < fmt.size() && fmt[j] == '.') {
+-            spec.push_back('.');
+             ++j;
++            prec = 0;
+             if (j < fmt.size() && fmt[j] == '*') {
+-                if (ai >= args.size()) throw AwkError{"printf: not enough arguments"};
+-                spec += std::to_string((long long)toNum(args[ai++]));
++                double p = toNum(nextArg());
+                 ++j;
++                prec = (p < 0) ? -1 : (long)std::min(p, 1e6);  // negative: as if omitted
+             } else {
+                 while (j < fmt.size() && std::isdigit((unsigned char)fmt[j]))
+-                    spec.push_back(fmt[j++]);
++                    prec = std::min(prec * 10 + (fmt[j++] - '0'), 1000000L);
+             }
+         }
+-        while (j < fmt.size() && std::strchr("hlLqjzt", fmt[j])) ++j;  // drop length modifiers
+-        if (j >= fmt.size()) {
++        while (j < fmt.size() && std::strchr("hlLqjzt", fmt[j]) && fmt[j] != '\0') ++j;
++        if (j >= fmt.size()) {  // a dangling '%' at the end is printed as is
+             out.append(fmt, i, std::string::npos);
+             break;
+         }
+-        char conv = fmt[j++];
+-        Value v = (ai < args.size()) ? args[ai++] : Value::Uninit();
++        const char conv = fmt[j++];
++        i = j;
++        const bool left = flags.find('-') != std::string::npos;
++
++        if (conv == '%') {  // gawk ignores any width given to %%
++            out.push_back('%');
++            continue;
++        }
++
++        std::string spec = "%" + flags;
++        if (width >= 0) spec += std::to_string(width);
++        if (prec >= 0) spec += "." + std::to_string(prec);
++
++        const bool numericConv = std::strchr("diouxXeEfFgGaA", conv) != nullptr;
++        if (numericConv) {
++            // NaN and infinity print as text for every numeric conversion,
++            // padded to the width, so all platforms agree.
++            const Value& peek = (ai < args.size()) ? args[ai] : Value::Uninit();
++            const double d = toNum(peek);
++            if (ai < args.size() && (std::isnan(d) || std::isinf(d))) {
++                ++ai;
++                std::string txt = nanInfText(d);
++                if (txt[0] != '-' && flags.find('+') != std::string::npos) txt = "+" + txt;
++                else if (txt[0] != '-' && flags.find(' ') != std::string::npos) txt = " " + txt;
++                out += padField(txt, width, left);
++                continue;
++            }
++        }
++
+         if (conv == 'd' || conv == 'i') {
+-            out += spf(spec + "lld", (long long)toNum(v));
++            const double d = toNum(nextArg());
++            {
++                const double t = std::trunc(d);
++                if (std::fabs(t) < 9.2e18) {
++                    out += spf(spec + "lld", (long long)t);
++                } else {  // beyond a 64-bit integer: all the digits, via %.0f
++                    std::string big = "%" + flags;
++                    if (width >= 0) big += std::to_string(width);
++                    out += spf(big + ".0f", t);
++                }
++            }
+         } else if (conv == 'o' || conv == 'u' || conv == 'x' || conv == 'X') {
+-            std::string s2 = spec + "ll";
+-            s2.push_back(conv);
+-            out += spf(s2, (unsigned long long)toNum(v));
++            const double d = toNum(nextArg());
++            const double t = std::trunc(d);
++            // Negative values wrap to two's complement as in gawk; anything
++            // that does not fit in 64 bits falls back to %g.
++            if (t >= 18446744073709551616.0 || t < -9.2e18) {
++                out += spf(spec + "g", d);  // too big for 64 bits: gawk uses %g
++            } else {
++                const unsigned long long u =
++                    (t < 0) ? (unsigned long long)(long long)t : (unsigned long long)t;
++                std::string s2 = spec + "ll";
++                s2.push_back(conv);
++                out += spf(s2, u);
++            }
+         } else if (conv == 'c') {
+-            int ch;
++            const Value& v = nextArg();
++            std::string ch;
+             if (v.hasStr && !v.hasNum)
+-                ch = v.str.empty() ? 0 : (unsigned char)v.str[0];
++                ch.assign(1, v.str.empty() ? '\0' : v.str[0]);
+             else
+-                ch = (int)(long long)toNum(v);
+-            out += spf(spec + "c", ch);
++                ch.assign(1, (char)(unsigned char)((long long)std::fmod(std::trunc(toNum(v)), 256.0)));
++            out += padField(ch, width, left);
+         } else if (conv == 's') {
+-            out += spf(spec + "s", toStr(v).c_str());
++            std::string str = toStr(nextArg());
++            if (prec >= 0 && (size_t)prec < str.size()) str.resize((size_t)prec);
++            out += padField(str, width, left);
+         } else if (std::strchr("eEfFgGaA", conv)) {
+             std::string s2 = spec;
+             s2.push_back(conv);
+-            out += spf(s2, toNum(v));
+-        } else {
++            out += spf(s2, toNum(nextArg()));
++        } else {  // not a conversion gawk knows: printed as written
+             out.push_back('%');
+             out.push_back(conv);
+         }
+-        i = j;
+     }
+     return out;
+ }
+ 
+ // ================================================================== input
+ 
++Interp::Reader::~Reader() {
++    if (pipe)
++        closePipe(pipe);
++    else if (ownsFd && fd >= 0)
++        closeFd(fd);
++}
++
++// Standard input as one shared reader: the main input and `getline < "-"'
++// draw records from the same buffer.
++Interp::ReaderPtr Interp::stdinReader() {
++    if (!stdin_) {
++        stdin_.reset(new Reader());
++        stdin_->fd = 0;
++#if defined(_WIN32)
++        stdin_->fd = _fileno(stdin);
++#endif
++    }
++    return stdin_;
++}
++
++// Appends the next chunk of input to the reader's buffer.  A read returns
++// whatever is available, so a record is processed as soon as its terminator
++// arrives.  At end of input a command's pipe is closed and its status kept.
++bool Interp::fillReader(Reader& r) {
++    if (r.eof || r.fd < 0) {
++        r.eof = true;
++        return false;
++    }
++    char buf[65536];
++    long n = readFd(r.fd, buf, sizeof buf);
++    if (n <= 0) {
++        r.eof = true;
++        if (r.pipe) {
++            r.status = closePipe(r.pipe);
++            r.pipe = nullptr;
++            r.fd = -1;
++        }
++        return false;
++    }
++    r.data.append(buf, (size_t)n);
++    return true;
++}
++
+ bool Interp::openNextInput() {
+     Cell* argv = arrayFor("ARGV");
+     double argcValue = toNum(getVar("ARGC"));
+@@ -2202,39 +2680,49 @@
+ 
+     while ((long long)argIdx_ < argc) {
+         long long index = (long long)argIdx_++;
+-        std::map<std::string, std::shared_ptr<Cell> >::const_iterator it =
+-            argv->arr.find(std::to_string(index));
++        std::map<std::string, CellPtr>::const_iterator it = argv->arr.find(std::to_string(index));
+         if (it == argv->arr.end()) continue;  // unset entry: nothing to read
+         std::string f = toStr(it->second->val);
+         if (f.empty()) continue;              // deleted / blanked operand
+ 
+-        std::string nm, val;
+         size_t eq = f.find('=');
+         if (eq != std::string::npos && eq > 0 && isValidVarName(f.substr(0, eq))) {
+-            nm = f.substr(0, eq);
+-            val = f.substr(eq + 1);
+-            setVar(nm, Value::StrNum(val));  // strnum, like -v
++            // A var=value operand; the value is processed for escapes and is
++            // strnum, as with -v.
++            setVar(f.substr(0, eq), Value::StrNum(decodeEscapes(f.substr(eq + 1))));
+             continue;
+         }
+-        std::unique_ptr<Reader> r(new Reader());
++        ReaderPtr r;
+         std::string err;
+         bool ok = true;
+         setVar("ERRNO", Value::Str(""));
+-        if (f == "-") {
+-            if (!readWholeStdin(r->data)) throw AwkError{"cannot read standard input"};
++        if (f == "-" || f == "/dev/stdin") {
++            r = stdinReader();
+             stdinRead_ = true;
+-        } else if (!readWholeFile(f, r->data, &err)) {
+-            ok = false;
++        } else {
++            bool isDir = false;
++            const int fd = openReadFd(f, err, isDir);
++            if (isDir) {  // gawk warns about a directory and moves on
++                diag("warning: command line argument `" + f + "' is a directory: skipped");
++                continue;
++            }
++            r.reset(new Reader());
++            if (fd < 0) {
++                ok = false;
++            } else {
++                r->fd = fd;
++                r->ownsFd = true;
++            }
+         }
+         openedInput_ = true;
+         currentFailed_ = !ok;
+         setVar("FILENAME", Value::Str(f));
+         setVar("FNR", Value::Num(0.0));
+         setVar("ARGIND", Value::Num((double)index));
+-        setRecord("");  // a new file starts with no current record
+-        recordSet_ = false;
++        // $0 is left alone: END (and BEGINFILE) still see the last record
++        // read, even when the file that follows is empty.
+         if (!ok) setVar("ERRNO", Value::Str(err));
+-        current_ = std::move(r);
++        current_ = r;
+         return true;
+     }
+ 
+@@ -2242,110 +2730,168 @@
+     // or the program deleted them -- the main input is standard input.
+     if (openedInput_ || stdinRead_) return false;
+     stdinRead_ = true;
+-    std::unique_ptr<Reader> r(new Reader());
+-    readWholeStdin(r->data);
+     setVar("ERRNO", Value::Str(""));
+     setVar("FILENAME", Value::Str("-"));
+     setVar("FNR", Value::Num(0.0));
+     setVar("ARGIND", Value::Num(0.0));
+-    setRecord("");
+     currentFailed_ = false;
+-    current_ = std::move(r);
++    current_ = stdinReader();
+     return true;
+ }
+ 
+ // Reads one record, setting RT to the text that ended it ("" at end of
+-// input).  RT is only touched when a record is actually produced.
++// input).  RT is only touched when a record is actually produced.  Input is
++// pulled in chunk by chunk as the record needs it.
+ bool Interp::readRecord(Reader& r, std::string& out) {
+-    if (r.pos >= r.data.size()) return false;
+-    std::string rs = toStr(getVar("RS"));
++    // Drop what earlier records consumed once it is most of the buffer.
++    if (r.pos > 0 && r.pos * 2 >= r.data.size()) {
++        r.data.erase(0, r.pos);
++        r.pos = 0;
++    }
++    const std::string rs = toStr(rs_->val);
+     std::string term;
++    auto setRT = [&](const std::string& t) {
++        rt_->val = Value::Str(t);
++        rt_->isScalar = true;
++        rt_->fresh = false;
++    };
+ 
+     if (rs.empty()) {  // paragraph mode: records are separated by blank lines
+         // A line break is "\n" or "\r\n", so CRLF files split into paragraphs
+         // too; like the single-character RS case, the CRs are dropped from the
+         // record (RT keeps the separator exactly as it appeared).
+-        const std::string& d = r.data;
+-        auto lineBreak = [&d](size_t at) -> size_t {
+-            if (at < d.size() && d[at] == '\n') return 1;
+-            if (at + 1 < d.size() && d[at] == '\r' && d[at + 1] == '\n') return 2;
+-            return 0;
+-        };
+-        size_t p = r.pos;
+-        for (size_t k; (k = lineBreak(p)) != 0;) p += k;  // leading blank lines
+-        if (p >= d.size()) {
+-            r.pos = d.size();
+-            return false;
+-        }
+-        size_t end = std::string::npos;
+-        for (size_t q = p; q < d.size();) {
+-            size_t k = lineBreak(q);
+-            if (k == 0) {
+-                ++q;
+-                continue;
++        for (;;) {
++            const std::string& d = r.data;
++            // A CR at the very end may be the first half of a CRLF.
++            if (!r.eof && !d.empty() && d.back() == '\r' && fillReader(r)) continue;
++            auto lineBreak = [&d](size_t at) -> size_t {
++                if (at < d.size() && d[at] == '\n') return 1;
++                if (at + 1 < d.size() && d[at] == '\r' && d[at + 1] == '\n') return 2;
++                return 0;
++            };
++            size_t p = r.pos;
++            for (size_t k = 0; (k = lineBreak(p)) != 0;) p += k;  // leading blank lines
++            if (p >= d.size()) {
++                if (fillReader(r)) continue;
++                r.pos = d.size();
++                return false;
++            }
++            size_t end = std::string::npos;
++            for (size_t q = p; q < d.size();) {
++                size_t k = lineBreak(q);
++                if (k == 0) {
++                    ++q;
++                    continue;
++                }
++                if (lineBreak(q + k) != 0) {  // a line break followed by a blank line
++                    end = q;
++                    break;
++                }
++                q += k;
+             }
+-            if (lineBreak(q + k) != 0) {  // a line break followed by a blank line
+-                end = q;
+-                break;
++            if (end == std::string::npos) {
++                if (fillReader(r)) continue;
++                end = d.size();  // last paragraph: drop trailing line breaks
++                while (end > p && d[end - 1] == '\n') {
++                    --end;
++                    if (end > p && d[end - 1] == '\r') --end;
++                }
+             }
+-            q += k;
++            size_t stop = end;
++            for (size_t k = 0; (k = lineBreak(stop)) != 0;) stop += k;
++            // More blank lines may follow in input not read yet.
++            if (stop >= d.size() && fillReader(r)) continue;
++            out.clear();
++            for (size_t i = p; i < end; ++i)
++                if (!(d[i] == '\r' && i + 1 < end && d[i + 1] == '\n')) out.push_back(d[i]);
++            term = d.substr(end, stop - end);
++            r.pos = stop;
++            setRT(term);
++            return true;
+         }
+-        if (end == std::string::npos) {  // last paragraph: drop trailing line breaks
+-            end = d.size();
+-            while (end > p && d[end - 1] == '\n') {
+-                --end;
+-                if (end > p && d[end - 1] == '\r') --end;
+-            }
+-        }
+-        size_t stop = end;
+-        for (size_t k; (k = lineBreak(stop)) != 0;) stop += k;
+-        out.clear();
+-        for (size_t i = p; i < end; ++i)
+-            if (!(d[i] == '\r' && i + 1 < end && d[i + 1] == '\n')) out.push_back(d[i]);
+-        term = r.data.substr(end, stop - end);
+-        r.pos = stop;
+-        setVar("RT", Value::Str(term));
+-        return true;
+     }
+ 
+     if (rs.size() == 1) {
+-        char c = rs[0];
+-        size_t e = r.data.find(c, r.pos);
+-        if (e == std::string::npos) {
+-            out = r.data.substr(r.pos);
+-            r.pos = r.data.size();
+-        } else {
+-            out = r.data.substr(r.pos, e - r.pos);
+-            r.pos = e + 1;
+-            term.assign(1, c);
++        const char c = rs[0];
++        size_t from = r.pos;
++        for (;;) {
++            size_t e = r.data.find(c, from);
++            if (e != std::string::npos) {
++                out = r.data.substr(r.pos, e - r.pos);
++                r.pos = e + 1;
++                term.assign(1, c);
++                break;
++            }
++            from = r.data.size();
++            if (!fillReader(r)) {
++                if (r.pos >= r.data.size()) return false;
++                out = r.data.substr(r.pos);
++                r.pos = r.data.size();
++                break;
++            }
+         }
+         if (!out.empty() && out.back() == '\r') out.pop_back();  // tolerate CRLF input
+-        setVar("RT", Value::Str(term));
++        setRT(term);
+         return true;
+     }
+ 
+-    const Regex& re = compileRegex(rs);
+-    RegexMatch m;
+-    if (!re.search(r.data, r.pos, m) || m.end == m.begin) {
+-        out = r.data.substr(r.pos);
+-        r.pos = r.data.size();
+-    } else {
+-        out = r.data.substr(r.pos, m.begin - r.pos);
+-        r.pos = m.end;
+-        term = r.data.substr(m.begin, m.end - m.begin);
++    std::shared_ptr<const Regex> re = compileRegex(rs);
++    for (;;) {
++        RegexMatch m;
++        const bool found = re->search(r.data, r.pos, m) && m.end > m.begin;
++        // A match that touches the end of what has been read might grow
++        // with more input, so it only counts once more input is in (or none
++        // is left).
++        if (found && (m.end < r.data.size() || r.eof)) {
++            out = r.data.substr(r.pos, m.begin - r.pos);
++            r.pos = m.end;
++            term = r.data.substr(m.begin, m.end - m.begin);
++            break;
++        }
++        if (!fillReader(r)) {
++            if (found) continue;  // eof is now set: the match stands
++            if (r.pos >= r.data.size()) return false;
++            out = r.data.substr(r.pos);
++            r.pos = r.data.size();
++            break;
++        }
+     }
+-    setVar("RT", Value::Str(term));
++    setRT(term);
+     return true;
+ }
+ 
+ // Runs the actions of a rule list (BEGIN, END, BEGINFILE, ENDFILE).
+-void Interp::runActions(const std::vector<Rule>& rules) {
+-    for (size_t i = 0; i < rules.size(); ++i)
+-        if (rules[i].action) exec(rules[i].action.get());
++Ctl Interp::runActions(const std::vector<Rule>& rules) {
++    for (size_t i = 0; i < rules.size(); ++i) {
++        if (!rules[i].action) continue;
++        Ctl c = exec(rules[i].action.get());
++        if (c != Ctl::Normal) return c;
++    }
++    return Ctl::Normal;
++}
++
++// Acts on how a BEGIN, END or ENDFILE action ended: `exit' leaves through
++// run(); a loop or function statement that escaped is an error.
++void Interp::topLevel(Ctl c, const char* where) {
++    switch (c) {
++        case Ctl::Normal: return;
++        case Ctl::Exit: throw ExitStmt();
++        case Ctl::Break: throw AwkError{"`break' is not allowed outside a loop"};
++        case Ctl::Continue: throw AwkError{"`continue' is not allowed outside a loop"};
++        case Ctl::Return: throw AwkError{"`return' used outside function context"};
++        case Ctl::Next: throw AwkError{std::string("`next' used in ") + where + " action"};
++        case Ctl::NextFile: throw AwkError{std::string("`nextfile' used in ") + where + " action"};
++    }
+ }
+ 
+ void Interp::endCurrentFile() {
+-    runActions(prog_->endfile);
++    try {
++        topLevel(runActions(prog_->endfile), "ENDFILE");
++    } catch (NextStmt&) {
++        throw AwkError{"`next' used in ENDFILE action"};
++    } catch (NextFileStmt&) {
++        throw AwkError{"`nextfile' used in ENDFILE action"};
++    }
+ }
+ 
+ bool Interp::nextMainRecord(std::string& out) {
+@@ -2355,11 +2901,21 @@
+             // A file that cannot be opened is fatal unless a BEGINFILE rule
+             // can inspect ERRNO and skip it with `nextfile'.
+             if (currentFailed_ && prog_->beginfile.empty())
+-                throw AwkError{"cannot open file '" + toStr(getVar("FILENAME")) +
+-                               "' for reading"};
++                throw AwkError{"cannot open file `" + toStr(getVar("FILENAME")) +
++                               "' for reading: " + toStr(getVar("ERRNO"))};
++            bool skip = false;
+             try {
+-                runActions(prog_->beginfile);
++                Ctl c = runActions(prog_->beginfile);
++                if (c == Ctl::NextFile)
++                    skip = true;
++                else
++                    topLevel(c, "BEGINFILE");
+             } catch (NextFileStmt&) {
++                skip = true;
++            } catch (NextStmt&) {
++                throw AwkError{"`next' used in BEGINFILE action"};
++            }
++            if (skip) {
+                 // ENDFILE still runs for a file that was opened and skipped.
+                 if (!currentFailed_) endCurrentFile();
+                 current_.reset();
+@@ -2367,12 +2923,14 @@
+                 continue;
+             }
+             if (currentFailed_)
+-                throw AwkError{"cannot open file '" + toStr(getVar("FILENAME")) +
+-                               "' for reading"};
++                throw AwkError{"cannot open file `" + toStr(getVar("FILENAME")) +
++                               "' for reading: " + toStr(getVar("ERRNO"))};
+         }
+         if (readRecord(*current_, out)) {
+-            setVar("NR", Value::Num(toNum(getVar("NR")) + 1.0));
+-            setVar("FNR", Value::Num(toNum(getVar("FNR")) + 1.0));
++            nr_->val = Value::Num(toNum(nr_->val) + 1.0);
++            fnr_->val = Value::Num(toNum(fnr_->val) + 1.0);
++            nr_->isScalar = fnr_->isScalar = true;
++            nr_->fresh = fnr_->fresh = false;
+             return true;
+         }
+         endCurrentFile();
+@@ -2380,23 +2938,22 @@
+     }
+ }
+ 
+-void Interp::runRule(const Rule& r) {
++Ctl Interp::runRule(const Rule& r) {
+     if (r.pat1) {
+         if (r.pat2) {
+             std::set<const Rule*>::iterator active = rangesActive_.find(&r);
+             if (active == rangesActive_.end()) {
+-                if (!truth(eval(r.pat1.get()))) return;
++                if (!truth(eval(r.pat1.get()))) return Ctl::Normal;
+                 rangesActive_.insert(&r);
+             }
+             if (truth(eval(r.pat2.get()))) rangesActive_.erase(&r);
+         } else {
+-            if (!truth(eval(r.pat1.get()))) return;
++            if (!truth(eval(r.pat1.get()))) return Ctl::Normal;
+         }
+     }
+-    if (r.action)
+-        exec(r.action.get());
+-    else
+-        writeOut(getRecord() + toStr(getVar("ORS")), 0, std::string());
++    if (r.action) return exec(r.action.get());
++    writeOut(getRecord() + toStr(ors_->val), 0, std::string());
++    return Ctl::Normal;
+ }
+ 
+ void Interp::mainLoop() {
+@@ -2404,27 +2961,41 @@
+     for (;;) {
+         if (!nextMainRecord(rec)) break;
+         setRecord(rec);
++        Ctl c = Ctl::Normal;
+         try {
+-            for (size_t i = 0; i < prog_->main.size(); ++i) runRule(prog_->main[i]);
+-        } catch (NextStmt&) {
+-            continue;
++            for (size_t i = 0; i < prog_->main.size() && c == Ctl::Normal; ++i)
++                c = runRule(prog_->main[i]);
++        } catch (NextStmt&) {  // `next' inside a function called by a rule
++            c = Ctl::Next;
+         } catch (NextFileStmt&) {
+-            endCurrentFile();
+-            current_.reset();
++            c = Ctl::NextFile;
++        }
++        switch (c) {
++            case Ctl::Normal:
++            case Ctl::Next:
++                break;
++            case Ctl::NextFile:
++                endCurrentFile();
++                current_.reset();
++                break;
++            default:
++                topLevel(c, "a rule");
+         }
+     }
+ }
+ 
+ void Interp::cleanup() {
+-    for (std::map<std::string, std::unique_ptr<std::ofstream> >::iterator it = outFiles_.begin();
+-         it != outFiles_.end(); ++it)
+-        it->second->flush();
++    std::fflush(stdout);
++    for (std::map<std::string, std::FILE*>::iterator it = outFiles_.begin(); it != outFiles_.end();
++         ++it)
++        std::fclose(it->second);
+     outFiles_.clear();
+     for (std::map<std::string, std::FILE*>::iterator it = outPipes_.begin(); it != outPipes_.end();
+          ++it)
+-        AWK_PCLOSE(it->second);
++        closePipe(it->second);
+     outPipes_.clear();
+     inFiles_.clear();
++    current_.reset();
+     std::fflush(stdout);
+ }
+ 
+@@ -2441,21 +3012,27 @@
+     prog_ = &prog;
+     initVars(operands);
+     // -v values are strnum: `-v n=10' must compare numerically with $1.
++    // main() has already processed them for escape sequences.
+     for (size_t i = 0; i < assigns.size(); ++i)
+         setVar(assigns[i].first, Value::StrNum(assigns[i].second));
+ 
+-    int code = 0;
+     try {
+-        runActions(prog.begin);
+-        // Input is only consumed when something can observe a record: a main
+-        // or END rule, or a per-file rule.  This is what keeps
+-        // `awk 'BEGIN{...}'` from waiting on standard input.
+-        if (!prog.main.empty() || !prog.end.empty() || !prog.beginfile.empty() ||
+-            !prog.endfile.empty())
+-            mainLoop();
+-    } catch (ExitStmt& e) {
+-        if (e.hasCode) code = e.code;
+-    } catch (Flow& f) {  // control flow that has no meaning here
++        try {
++            topLevel(runActions(prog.begin), "BEGIN");
++            // Input is only consumed when something can observe a record: a
++            // main or END rule, or a per-file rule.  This is what keeps
++            // `awk 'BEGIN{...}'` from waiting on standard input.
++            if (!prog.main.empty() || !prog.end.empty() || !prog.beginfile.empty() ||
++                !prog.endfile.empty())
++                mainLoop();
++        } catch (ExitStmt&) {
++            // `exit' skips the remaining input but still runs END.
++        }
++        try {
++            topLevel(runActions(prog.end), "END");
++        } catch (ExitStmt&) {
++        }
++    } catch (Flow& f) {  // `next' or `nextfile' from a function called in BEGIN/END
+         diag(f.misuse);
+         cleanup();
+         return 2;
+@@ -2465,24 +3042,8 @@
+         return 2;
+     }
+ 
+-    try {
+-        runActions(prog.end);
+-    } catch (ExitStmt& e) {
+-        // A bare `exit' in END keeps the status an earlier `exit n' set.
+-        if (e.hasCode) code = e.code;
+-    } catch (AwkError& e) {
+-        diag(e.msg);
+-        cleanup();
+-        return 2;
+-    } catch (...) {
+-        // break/continue/next/nextfile/return have no meaning in END.
+-        diag("illegal control flow in END");
+-        cleanup();
+-        return 2;
+-    }
+-
+     cleanup();
+-    return code;
++    return exitCode_;
+ }
+ 
+ }  // namespace awk
+--- a/regex.h	2026-12-05 16:23:36.807482750 -0500
++++ b/regex.h	2026-12-05 16:24:42.176402886 -0500
+@@ -55,9 +55,9 @@
+ struct RegexInst {
+     enum Op { Char, Any, Class, Split, Jmp, Save, Assert, Match };
+     Op op = Match;
+-    int a = 0;  // Split/Jmp: target; Save: slot; Assert: kind; Class: set index
++    int a = 0;  // Split/Jmp: target; Save: slot; Assert: kind
+     int b = 0;  // Split: second target
+-    int set = 0;
++    int set = 0;  // Class: index into the byte sets
+     unsigned char ch = 0;
+ };
+ 
+@@ -94,11 +94,18 @@
+     int groups_ = 0;
+     bool icase_ = false;
+ 
+-    void closure(std::vector<Thread>& list, std::vector<char>& seen, int pc, size_t pos,
+-                 size_t start, const CaptureSet& caps, const std::string& s,
++    // A pending epsilon-closure step: the explicit stack that replaces
++    // recursion, so long chains of optional items cannot overflow the
++    // machine stack.
++    struct Pending {
++        int pc;
++        CaptureSet caps;
++    };
++
++    void closure(std::vector<Thread>& list, std::vector<char>& seen, std::vector<Pending>& work,
++                 int pc, size_t pos, size_t start, const CaptureSet& caps, const std::string& s,
+                  bool wantCaps) const;
+     static bool assertHolds(int kind, size_t pos, const std::string& s);
+-    static bool isWordByte(unsigned char c);
+ };
+ 
+ }  // namespace awk
+--- a/regex.cpp	2026-12-05 16:23:36.807255481 -0500
++++ b/regex.cpp	2026-12-05 16:24:58.628927001 -0500
+@@ -184,6 +184,9 @@
+         switch (c) {
+             case '(': {
+                 advance();
++                // Parsing recurses once per open group; cap it so a hostile
++                // pattern cannot exhaust the stack.
++                if (depth_ >= 1000) fail("regular expression nested too deeply");
+                 int g = ++groups_;
+                 ++depth_;
+                 NodePtr inner = parseAlt();
+@@ -548,8 +551,6 @@
+     groups_ = data.groups;
+ }
+ 
+-bool Regex::isWordByte(unsigned char c) { return std::isalnum(c) != 0 || c == '_'; }
+-
+ bool Regex::assertHolds(int kind, size_t pos, const std::string& s) {
+     const bool left = pos > 0 && isWordByte((unsigned char)s[pos - 1]);
+     const bool right = pos < s.size() && isWordByte((unsigned char)s[pos]);
+@@ -564,35 +565,40 @@
+     return false;
+ }
+ 
+-void Regex::closure(std::vector<Thread>& list, std::vector<char>& seen, int pc, size_t pos,
+-                    size_t start, const CaptureSet& caps, const std::string& s,
++// Follows every epsilon transition from `pc', adding the threads that stop
++// at a consuming instruction (or Match) to `list'.  This is a depth-first
++// walk done with an explicit stack: pushing a Split's second branch before
++// its first makes the first branch (and everything it reaches) come out
++// first, which is the same priority order the recursive form produced.
++void Regex::closure(std::vector<Thread>& list, std::vector<char>& seen, std::vector<Pending>& work,
++                    int pc, size_t pos, size_t start, const CaptureSet& caps, const std::string& s,
+                     bool wantCaps) const {
+-    if (seen[(size_t)pc]) return;
+-    seen[(size_t)pc] = 1;
+-    const RegexInst& in = prog_[(size_t)pc];
+-    switch (in.op) {
+-        case RegexInst::Jmp:
+-            closure(list, seen, in.a, pos, start, caps, s, wantCaps);
+-            return;
+-        case RegexInst::Split:
+-            closure(list, seen, in.a, pos, start, caps, s, wantCaps);
+-            closure(list, seen, in.b, pos, start, caps, s, wantCaps);
+-            return;
+-        case RegexInst::Save: {
+-            if (!wantCaps) {
+-                closure(list, seen, pc + 1, pos, start, caps, s, wantCaps);
+-                return;
+-            }
+-            CaptureSet next = caps;
+-            if (in.a >= 0 && in.a < next.size()) next.set(in.a, (long)pos);
+-            closure(list, seen, pc + 1, pos, start, next, s, wantCaps);
+-            return;
++    work.clear();
++    work.push_back(Pending{pc, caps});
++    while (!work.empty()) {
++        Pending cur = std::move(work.back());
++        work.pop_back();
++        if (seen[(size_t)cur.pc]) continue;
++        seen[(size_t)cur.pc] = 1;
++        const RegexInst& in = prog_[(size_t)cur.pc];
++        switch (in.op) {
++            case RegexInst::Jmp:
++                work.push_back(Pending{in.a, std::move(cur.caps)});
++                break;
++            case RegexInst::Split:
++                work.push_back(Pending{in.b, cur.caps});
++                work.push_back(Pending{in.a, std::move(cur.caps)});
++                break;
++            case RegexInst::Save:
++                if (wantCaps && in.a >= 0 && in.a < cur.caps.size()) cur.caps.set(in.a, (long)pos);
++                work.push_back(Pending{cur.pc + 1, std::move(cur.caps)});
++                break;
++            case RegexInst::Assert:
++                if (assertHolds(in.a, pos, s)) work.push_back(Pending{cur.pc + 1, std::move(cur.caps)});
++                break;
++            default:
++                list.push_back(Thread{cur.pc, start, std::move(cur.caps)});
+         }
+-        case RegexInst::Assert:
+-            if (assertHolds(in.a, pos, s)) closure(list, seen, pc + 1, pos, start, caps, s, wantCaps);
+-            return;
+-        default:
+-            list.push_back(Thread{pc, start, caps});
+     }
+ }
+ 
+@@ -600,6 +606,7 @@
+     if (from > s.size()) return false;
+     const bool wantCaps = caps && groups_ > 0;
+     std::vector<Thread> cur, next;
++    std::vector<Pending> work;
+     std::vector<char> seen(prog_.size(), 0);
+     CaptureSet none;
+     none.reset(wantCaps ? 2 * (groups_ + 1) : 0);
+@@ -612,8 +619,8 @@
+         std::fill(seen.begin(), seen.end(), 0);
+         cur.clear();
+         for (size_t k = 0; k < next.size(); ++k)
+-            closure(cur, seen, next[k].pc, pos, next[k].start, next[k].caps, s, wantCaps);
+-        if (!matched) closure(cur, seen, 0, pos, pos, none, s, wantCaps);
++            closure(cur, seen, work, next[k].pc, pos, next[k].start, next[k].caps, s, wantCaps);
++        if (!matched) closure(cur, seen, work, 0, pos, pos, none, s, wantCaps);
+         if (cur.empty()) {
+             // Nothing can match here; move the start position along.  (An
+             // assertion that fails leaves no threads behind either.)
+--- a/main.cpp	2026-12-05 16:23:36.807741463 -0500
++++ b/main.cpp	2026-12-05 16:31:35.034465818 -0500
+@@ -8,8 +8,22 @@
+ #include <vector>
+ 
+ #if defined(_WIN32)
++#  ifndef NOMINMAX
++#    define NOMINMAX
++#  endif
++#  ifndef WIN32_LEAN_AND_MEAN
++#    define WIN32_LEAN_AND_MEAN
++#  endif
+ #  include <fcntl.h>
+ #  include <io.h>
++#  include <process.h>
++#  include <windows.h>
++#  include <shellapi.h>
++#  if defined(_MSC_VER)
++#    pragma comment(lib, "shell32.lib")
++#  endif
++#else
++#  include <pthread.h>
+ #endif
+ 
+ namespace {
+@@ -26,8 +40,9 @@
+     std::printf("%s %s\nBuild date: %s\nAuthor: %s\n", kProgName, kVersion, kBuildDate, kAuthor);
+ }
+ 
+-void usage() {
+-    std::fprintf(stderr,
++// --help writes to stdout (and succeeds); a usage error writes to stderr.
++void usage(std::FILE* to) {
++    std::fprintf(to,
+                  "%s %s\n"
+                  "usage: %s [-F fs] [-v var=value] 'program' [file ...]\n"
+                  "       %s [-F fs] [-v var=value] -f programfile [file ...]\n"
+@@ -42,21 +57,135 @@
+                    const std::string& arg) {
+     size_t eq = arg.find('=');
+     if (eq == std::string::npos || eq == 0) return false;
+-    assigns.push_back(std::make_pair(arg.substr(0, eq), arg.substr(eq + 1)));
++    // The value is processed for escape sequences, as gawk does for -v.
++    assigns.push_back(std::make_pair(arg.substr(0, eq), awk::decodeEscapes(arg.substr(eq + 1))));
+     return true;
+ }
+ 
++// -F's argument: escapes are processed, and a lone "t" means a tab, as in
++// gawk (`-Ft').
++std::string fieldSeparatorArg(const std::string& v) {
++    if (v == "t") return "\t";
++    return awk::decodeEscapes(v);
++}
++
++// The name the program was invoked by, for ARGV[0]: the last path component,
++// without a Windows ".exe".
++std::string invokedName(const std::string& argv0) {
++    size_t slash = argv0.find_last_of("/\\");
++    std::string base = (slash == std::string::npos) ? argv0 : argv0.substr(slash + 1);
++    if (base.size() > 4) {
++        std::string ext = base.substr(base.size() - 4);
++        for (size_t i = 0; i < ext.size(); ++i) ext[i] = (char)std::tolower((unsigned char)ext[i]);
++        if (ext == ".exe") base.resize(base.size() - 4);
++    }
++    return base.empty() ? std::string("awk") : base;
++}
++
++// The command line as UTF-8 strings.  On Windows the narrow argv is in the
++// ANSI code page, which cannot hold every file name, so the wide command
++// line is converted instead.
++std::vector<std::string> commandLine(int argc, char** argv) {
++    std::vector<std::string> args;
++#if defined(_WIN32)
++    int wargc = 0;
++    wchar_t** wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
++    if (wargv) {
++        for (int i = 0; i < wargc; ++i) {
++            const int len = (int)wcslen(wargv[i]);
++            int n = WideCharToMultiByte(CP_UTF8, 0, wargv[i], len, nullptr, 0, nullptr, nullptr);
++            std::string s((size_t)n, '\0');
++            if (n > 0) WideCharToMultiByte(CP_UTF8, 0, wargv[i], len, &s[0], n, nullptr, nullptr);
++            args.push_back(s);
++        }
++        LocalFree(wargv);
++        return args;
++    }
++#endif
++    for (int i = 0; i < argc; ++i) args.push_back(argv[i]);
++    return args;
++}
++
++// ----------------------------------------------------------------- big stack
++// The interpreter recurses on user function calls and on nested
++// expressions, and a deep recursion must end in an error message, not a
++// crash.  The main thread's stack is 1 MB on Windows, which is only a few
++// hundred awk-level calls, so the program runs on a thread of its own with a
++// large stack, and awk::stackCheck() keeps it within that.  The memory is
++// only reserved, not committed, until it is used.
++const size_t kBigStack = sizeof(void*) >= 8 ? (size_t)512 << 20 : (size_t)64 << 20;
++const size_t kStackMargin = (size_t)4 << 20;  // headroom for C library calls
++const size_t kFallbackBudget = (size_t)512 << 10;
++
++struct Job {
++    std::function<int()> body;
++    size_t budget = 0;
++    int result = 2;
++};
++
++void runJob(Job& job) {
++    awk::stackInit(job.budget);
++    job.result = job.body();
++}
++
++#if defined(_WIN32)
++unsigned __stdcall jobThread(void* p) {
++    runJob(*static_cast<Job*>(p));
++    return 0;
++}
++#else
++void* jobThread(void* p) {
++    runJob(*static_cast<Job*>(p));
++    return nullptr;
++}
++#endif
++
++int runWithBigStack(std::function<int()> body) {
++    Job job;
++    job.body = std::move(body);
++    job.budget = kBigStack - kStackMargin;
++#if defined(_WIN32)
++    uintptr_t h = _beginthreadex(nullptr, (unsigned)kBigStack, jobThread, &job,
++                                 STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
++    if (h != 0) {
++        WaitForSingleObject((HANDLE)h, INFINITE);
++        CloseHandle((HANDLE)h);
++        return job.result;
++    }
++#else
++    pthread_attr_t attr;
++    if (pthread_attr_init(&attr) == 0) {
++        pthread_t tid;
++        bool started = pthread_attr_setstacksize(&attr, kBigStack) == 0 &&
++                       pthread_create(&tid, &attr, jobThread, &job) == 0;
++        pthread_attr_destroy(&attr);
++        if (started) {
++            pthread_join(tid, nullptr);
++            return job.result;
++        }
++    }
++#endif
++    // No thread: run here, with a budget that fits a default-sized stack.
++    job.budget = kFallbackBudget;
++    runJob(job);
++    return job.result;
++}
++
+ }  // namespace
+ 
+ int main(int argc, char** argv) {
+ #if defined(_WIN32)
+     // Unix-style line endings on output, so pipelines and captured files match
+-    // other awk implementations byte for byte.  Input stays in text mode, and
+-    // records read from files drop a trailing CR.
++    // other awk implementations byte for byte.  Piped or redirected input is
++    // read in binary mode too, like files: CRLF is handled when records are
++    // split, and a Ctrl-Z byte in the data is not taken as end of input.  A
++    // console keeps text mode so Ctrl-Z still ends typed input.
+     _setmode(_fileno(stdout), _O_BINARY);
+     _setmode(_fileno(stderr), _O_BINARY);
++    if (!_isatty(_fileno(stdin))) _setmode(_fileno(stdin), _O_BINARY);
+ #endif
+ 
++    const std::vector<std::string> args = commandLine(argc, argv);
+     std::vector<std::pair<std::string, std::string> > assigns;
+     std::vector<std::string> programFiles;
+     std::vector<std::string> operands;
+@@ -64,8 +193,8 @@
+     bool haveProgram = false;
+     bool noMoreOptions = false;
+ 
+-    for (int i = 1; i < argc; ++i) {
+-        std::string a = argv[i];
++    for (size_t i = 1; i < args.size(); ++i) {
++        const std::string& a = args[i];
+ 
+         if (!noMoreOptions && a == "--") {
+             noMoreOptions = true;
+@@ -74,15 +203,15 @@
+ 
+         if (!noMoreOptions && a.size() >= 2 && a[0] == '-') {
+             if (a == "-f" || a == "-v" || a == "-F") {
+-                if (i + 1 >= argc) {
++                if (i + 1 >= args.size()) {
+                     std::fprintf(stderr, "%s: option %s requires an argument\n", kProgName, a.c_str());
+                     return 2;
+                 }
+-                std::string val = argv[++i];
++                std::string val = args[++i];
+                 if (a == "-f")
+                     programFiles.push_back(val);
+                 else if (a == "-F")
+-                    assigns.push_back(std::make_pair(std::string("FS"), val));
++                    assigns.push_back(std::make_pair(std::string("FS"), fieldSeparatorArg(val)));
+                 else if (!addAssignment(assigns, val))
+                     std::fprintf(stderr, "%s: malformed -v assignment '%s'\n", kProgName, val.c_str());
+                 continue;
+@@ -92,7 +221,7 @@
+                 continue;
+             }
+             if (a.compare(0, 2, "-F") == 0) {
+-                assigns.push_back(std::make_pair(std::string("FS"), a.substr(2)));
++                assigns.push_back(std::make_pair(std::string("FS"), fieldSeparatorArg(a.substr(2))));
+                 continue;
+             }
+             if (a.compare(0, 2, "-v") == 0) {
+@@ -101,7 +230,7 @@
+                 continue;
+             }
+             if (a == "-h" || a == "--help") {
+-                usage();
++                usage(stdout);
+                 return 0;
+             }
+             if (a == "-V" || a == "--version") {
+@@ -109,7 +238,7 @@
+                 return 0;
+             }
+             std::fprintf(stderr, "%s: unknown option '%s'\n", kProgName, a.c_str());
+-            usage();
++            usage(stderr);
+             return 2;
+         }
+ 
+@@ -133,7 +262,7 @@
+                 size_t n;
+                 while ((n = std::fread(buf, 1, sizeof buf, stdin)) > 0) text.append(buf, n);
+             } else if (!awk::readWholeFile(programFiles[i], text)) {
+-                std::fprintf(stderr, "%s: cannot open program file '%s'\n",kProgName,
++                std::fprintf(stderr, "%s: cannot open program file '%s'\n", kProgName,
+                              programFiles[i].c_str());
+                 return 2;
+             }
+@@ -143,20 +272,26 @@
+     } else if (haveProgram) {
+         source = programText;
+     } else {
+-        usage();
++        usage(stderr);
+         return 2;
+     }
+ 
+-    try {
+-        awk::Program prog = awk::parseProgram(source);
+-        awk::Interp interp;
+-        interp.setProgName(kProgName);
+-        return interp.run(prog, operands, assigns);
+-    } catch (awk::AwkError& e) {
+-        std::fprintf(stderr, "%s: %s\n", kProgName, e.msg.c_str());
+-        return 2;
+-    } catch (std::exception& e) {
+-        std::fprintf(stderr, "%s: internal error: %s\n", kProgName, e.what());
+-        return 2;
+-    }
++    const std::string argv0 = invokedName(args.empty() ? std::string() : args[0]);
++    return runWithBigStack([&]() -> int {
++        try {
++            awk::Program prog = awk::parseProgram(source);
++            awk::Interp interp;
++            interp.setProgName(kProgName);
++            interp.setArgv0(argv0);
++            return interp.run(prog, operands, assigns);
++        } catch (awk::AwkError& e) {
++            std::fflush(stdout);
++            std::fprintf(stderr, "%s: %s\n", kProgName, e.msg.c_str());
++            return 2;
++        } catch (std::exception& e) {
++            std::fflush(stdout);
++            std::fprintf(stderr, "%s: internal error: %s\n", kProgName, e.what());
++            return 2;
++        }
++    });
+ }
