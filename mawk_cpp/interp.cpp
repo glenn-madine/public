@@ -306,31 +306,89 @@ bool validFloatFormat(const std::string& fmt) {
 }
 
 // NaN and infinity are spelled here rather than by the C runtime, which
-// differs between platforms (MSVC prints NaN as "-nan(ind)").  The sign of a
-// NaN is shown, as glibc does: log(-1) is "-nan".
+// differs between platforms (MSVC prints NaN as "-nan(ind)").  gawk always
+// shows the sign: "+inf", "-inf", "+nan", "-nan" (log(-1) is "-nan").
 std::string nanInfText(double d) {
-    if (std::isnan(d)) return std::signbit(d) ? "-nan" : "nan";
-    return d < 0 ? "-inf" : "inf";
+    if (std::isnan(d)) return std::signbit(d) ? "-nan" : "+nan";
+    return d < 0 ? "-inf" : "+inf";
+}
+
+// snprintf into a buffer that grows when the result does not fit.
+std::string formatC(const std::string& spec, double v) {
+    char buf[512];
+    int n = std::snprintf(buf, sizeof buf, spec.c_str(), v);
+    if (n < 0) return std::string();
+    if ((size_t)n < sizeof buf) return std::string(buf, (size_t)n);
+    std::vector<char> big((size_t)n + 1);
+    std::snprintf(big.data(), big.size(), spec.c_str(), v);
+    return std::string(big.data(), (size_t)n);
+}
+
+// Formats one number with a CONVFMT/OFMT-style format the way gawk does: the
+// format may hold literal text, `%%', and one conversion of any kind -- an
+// integer one included, so CONVFMT = "%d" turns 3.7 into "3".  A format with
+// no conversion at all is copied as it is.  Conversions after the first have
+// no argument and print nothing.
+std::string formatNumber(const std::string& fmt, double d) {
+    std::string out;
+    bool used = false;
+    for (size_t i = 0; i < fmt.size(); ++i) {
+        if (fmt[i] != '%') {
+            out.push_back(fmt[i]);
+            continue;
+        }
+        if (i + 1 < fmt.size() && fmt[i + 1] == '%') {
+            out.push_back('%');
+            ++i;
+            continue;
+        }
+        size_t j = i + 1;
+        std::string spec = "%";
+        while (j < fmt.size() && std::strchr("-+ #0'", fmt[j]) && fmt[j] != '\0') {
+            if (fmt[j] != '\'') spec.push_back(fmt[j]);  // grouping: no-op in C locale
+            ++j;
+        }
+        while (j < fmt.size() && (std::isdigit((unsigned char)fmt[j]) || fmt[j] == '.'))
+            spec.push_back(fmt[j++]);
+        while (j < fmt.size() && std::strchr("hlLqjzt", fmt[j]) && fmt[j] != '\0') ++j;
+        if (j >= fmt.size()) {
+            out.append(fmt, i, std::string::npos);
+            break;
+        }
+        const char conv = fmt[j];
+        i = j;
+        if (used) continue;
+        used = true;
+        // Integer conversions print the truncated value's digits via "%.0f"
+        // (which takes the flags and width but not the precision).
+        const std::string intSpec = spec.substr(0, spec.find('.')) + ".0f";
+        if (conv == 'd' || conv == 'i') {
+            const double t = std::trunc(d);
+            if (std::fabs(t) < 9.2e18) {  // keeps the precision (%5.3d)
+                char buf[128];
+                std::snprintf(buf, sizeof buf, (spec + "lld").c_str(), (long long)t);
+                out += buf;
+            } else {
+                out += formatC(intSpec, t);
+            }
+        } else if (std::strchr("eEfFgGaA", conv)) {
+            out += formatC(spec + conv, d);
+        } else if (std::strchr("ouxX", conv) && d >= 0) {
+            out += formatC(intSpec, std::trunc(d));  // rare; decimal digits
+        } else {
+            out += formatC("%.6g", d);
+        }
+    }
+    return out;
 }
 
 std::string numToStr(double d, const std::string& fmt) {
     if (std::isnan(d) || std::isinf(d)) return nanInfText(d);
-    if (d == std::floor(d)) {  // integral values always print in full
-        char buf[512];
-        std::snprintf(buf, sizeof buf, "%.0f", d);
-        return std::string(buf);
-    }
-    std::string f = validFloatFormat(fmt) ? fmt : std::string("%.6g");
-    // The `'' (thousands grouping) flag does nothing in the C locale, and the
-    // Microsoft C runtime rejects it outright, so it is dropped.
-    f.erase(std::remove(f.begin(), f.end(), '\''), f.end());
-    char buf[512];
-    int n = std::snprintf(buf, sizeof buf, f.c_str(), d);
-    if (n < 0) return std::string();
-    if ((size_t)n < sizeof buf) return std::string(buf, (size_t)n);
-    std::vector<char> big((size_t)n + 1);  // a wide CONVFMT such as "%600.2f"
-    std::snprintf(big.data(), big.size(), f.c_str(), d);
-    return std::string(big.data(), (size_t)n);
+    if (d == 0.0) return "0";  // negative zero prints as 0, as in gawk
+    if (d == std::floor(d) && std::fabs(d) < 1e300) return formatC("%.0f", d);  // integers in full
+    // The usual "%.6g"-style format goes straight to the C library.
+    if (validFloatFormat(fmt) && fmt.find('\'') == std::string::npos) return formatC(fmt, d);
+    return formatNumber(fmt, d);
 }
 
 // ---------------------------------------------------------------- integers
@@ -1141,6 +1199,7 @@ void Interp::setField(int i, const Value& v) {
 
 void Interp::rebuildRecord() {
     const std::string ofs = toStr(ofs_->val);
+    recordSet_ = true;  // assigning a field (or NF) gives $0 a value
     record_.clear();
     for (size_t i = 0; i < fields_.size(); ++i) {
         if (i) record_ += ofs;
@@ -1156,13 +1215,19 @@ void Interp::rebuildRecord() {
 std::string Interp::toStr(const Value& v) {
     if (v.hasStr) return v.str;
     const Value& f = convfmt_->val;
-    return numToStr(v.num, f.hasStr ? f.str : std::string("%.6g"));
+    // A numeric CONVFMT/OFMT is used as its string form (CONVFMT = 5 makes
+    // every conversion "5", as in gawk); %.6g turns it into one without
+    // recursing through this function.
+    return numToStr(v.num, f.hasStr ? f.str : numToStr(f.num, "%.6g"));
 }
 
 std::string Interp::outStr(const Value& v) {
     if (v.hasStr) return v.str;
     const Value& f = ofmt_->val;
-    return numToStr(v.num, f.hasStr ? f.str : std::string("%.6g"));
+    // A numeric CONVFMT/OFMT is used as its string form (CONVFMT = 5 makes
+    // every conversion "5", as in gawk); %.6g turns it into one without
+    // recursing through this function.
+    return numToStr(v.num, f.hasStr ? f.str : numToStr(f.num, "%.6g"));
 }
 
 double Interp::toNum(const Value& v) {
@@ -1570,6 +1635,7 @@ void Interp::assign(Expr* lv, const Value& v) {
 Ctl Interp::exec(Stmt* s) {
     if (!s) return Ctl::Normal;
     stackCheck();
+    if (s->line > 0) curLine_ = s->line;
     switch (s->kind) {
         case StmtKind::Block:
             for (size_t i = 0; i < s->kids.size(); ++i) {
@@ -1595,8 +1661,10 @@ Ctl Interp::exec(Stmt* s) {
             if (s->kids.size() > 1) return exec(s->kids[1].get());
             return Ctl::Normal;
 
+        // Loops point messages back at themselves before each test and
+        // increment: the body has moved the current line on.
         case StmtKind::While:
-            while (truth(eval(s->exprs[0].get()))) {
+            while ((curLine_ = s->line, truth(eval(s->exprs[0].get())))) {
                 Ctl c = exec(s->kids[0].get());
                 if (c == Ctl::Break) break;
                 if (c != Ctl::Normal && c != Ctl::Continue) return c;
@@ -1608,6 +1676,7 @@ Ctl Interp::exec(Stmt* s) {
                 Ctl c = exec(s->kids[0].get());
                 if (c == Ctl::Break) break;
                 if (c != Ctl::Normal && c != Ctl::Continue) return c;
+                curLine_ = s->line;
                 if (!truth(eval(s->exprs[0].get()))) break;
             }
             return Ctl::Normal;
@@ -1615,10 +1684,12 @@ Ctl Interp::exec(Stmt* s) {
         case StmtKind::For:
             if (s->exprs[0]) eval(s->exprs[0].get());
             for (;;) {
+                curLine_ = s->line;
                 if (s->exprs[1] && !truth(eval(s->exprs[1].get()))) break;
                 Ctl c = exec(s->kids[0].get());
                 if (c == Ctl::Break) break;
                 if (c != Ctl::Normal && c != Ctl::Continue) return c;
+                curLine_ = s->line;
                 if (s->exprs[2]) eval(s->exprs[2].get());
             }
             return Ctl::Normal;
@@ -1731,7 +1802,7 @@ Value Interp::callFunction(const std::string& name, const std::vector<ExprPtr>& 
     }
     const Function& fn = fit->second;
     if (args.size() > fn.params.size())  // gawk warns and drops the extras
-        diag("warning: function `" + name + "' called with more arguments than declared");
+        warn("function `" + name + "' called with more arguments than declared");
 
     // Resolve arguments in the caller's frame first.
     std::vector<Value> values(args.size());
@@ -1803,7 +1874,13 @@ Value Interp::invokeFunction(const Function& fn, const std::vector<Value>& value
         }
     } swapIn(*this, frame, fn.params);
 
-    switch (exec(fn.body.get())) {
+    // While the body runs, messages name its lines; afterwards the caller's
+    // statement is current again.  (After an error the callee's line is
+    // left in place: that is where the error happened.)
+    const int callerLine = curLine_;
+    const Ctl how = exec(fn.body.get());
+    curLine_ = callerLine;
+    switch (how) {
         case Ctl::Normal: return Value::Uninit();
         case Ctl::Return: return retVal_;
         // The rest have to get back out through the expression that made the
@@ -2013,16 +2090,16 @@ Value Interp::callBuiltin(const std::string& name, const std::vector<ExprPtr>& a
     if (name == "substr") {
         if (n < 2) throw AwkError{"substr: not enough arguments"};
         std::string s = toStr(eval(args[0].get()));
-        // substr(s, m, n) is the characters at positions m .. m+n-1 that exist.
-        // The end is worked out from the start as given, *then* the start is
-        // clamped to 1, so substr("hello", 0, 2) is "h" as in gawk.  Doubles
-        // keep huge or negative arguments from overflowing an integer.
+        // gawk moves a start below 1 up to 1 *without* shortening the length,
+        // so substr("hello", 0, 2) is "he" (checked against gawk 5.2.1); a
+        // negative length gives "".  Doubles keep huge arguments from
+        // overflowing an integer.
         const double total = (double)s.size();
         double start = std::trunc(toNum(eval(args[1].get())));
-        double endExcl = total + 1.0;
-        if (n > 2) endExcl = start + std::trunc(toNum(eval(args[2].get())));
-        if (std::isnan(start) || std::isnan(endExcl)) return Value::Str("");
+        double len = (n > 2) ? std::trunc(toNum(eval(args[2].get()))) : total + 1.0;
+        if (std::isnan(start) || std::isnan(len)) return Value::Str("");
         if (start < 1.0) start = 1.0;
+        double endExcl = (n > 2) ? start + len : total + 1.0;
         if (endExcl > total + 1.0) endExcl = total + 1.0;
         if (endExcl <= start) return Value::Str("");
         return Value::Str(s.substr((size_t)start - 1, (size_t)(endExcl - start)));
@@ -2176,6 +2253,8 @@ Value Interp::callBuiltin(const std::string& name, const std::vector<ExprPtr>& a
         name == "int") {
         if (n < 1) throw AwkError{name + ": not enough arguments"};
         double d = toNum(eval(args[0].get()));
+        if ((name == "log" || name == "sqrt") && d < 0)
+            warn(name + ": received negative argument " + numToStr(d, "%.6g"));
         if (name == "sin") return Value::Num(std::sin(d));
         if (name == "cos") return Value::Num(std::cos(d));
         if (name == "exp") return Value::Num(std::exp(d));
@@ -2382,14 +2461,9 @@ Value Interp::doGetline(Expr* e) {
     }
     ReaderPtr r = it->second;  // held: the assignment below could close it
 
+    // NR and FNR are left alone: gawk 5.2.1 counts neither `getline < file'
+    // nor `cmd | getline' as main input.
     if (!readRecord(*r, rec)) return Value::Num(0.0);
-    // `cmd | getline' counts as reading a record (NR, not FNR); getline from
-    // a file does not.
-    if (e->getlineKind == 2) {
-        nr_->val = Value::Num(toNum(nr_->val) + 1.0);
-        nr_->isScalar = true;
-        nr_->fresh = false;
-    }
     if (e->kids[0])
         assign(e->kids[0].get(), Value::StrNum(rec));
     else
@@ -2564,16 +2638,13 @@ std::string Interp::formatPrintf(const std::vector<ExprPtr>& exprs) {
 
         const bool numericConv = std::strchr("diouxXeEfFgGaA", conv) != nullptr;
         if (numericConv) {
-            // NaN and infinity print as text for every numeric conversion,
-            // padded to the width, so all platforms agree.
+            // NaN and infinity print as text for every numeric conversion, so
+            // all platforms agree.  gawk ignores the width for them.
             const Value& peek = (ai < args.size()) ? args[ai] : Value::Uninit();
             const double d = toNum(peek);
             if (ai < args.size() && (std::isnan(d) || std::isinf(d))) {
                 ++ai;
-                std::string txt = nanInfText(d);
-                if (txt[0] != '-' && flags.find('+') != std::string::npos) txt = "+" + txt;
-                else if (txt[0] != '-' && flags.find(' ') != std::string::npos) txt = " " + txt;
-                out += padField(txt, width, left);
+                out += nanInfText(d);
                 continue;
             }
         }
@@ -2703,7 +2774,7 @@ bool Interp::openNextInput() {
             bool isDir = false;
             const int fd = openReadFd(f, err, isDir);
             if (isDir) {  // gawk warns about a directory and moves on
-                diag("warning: command line argument `" + f + "' is a directory: skipped");
+                warn("command line argument `" + f + "' is a directory: skipped");
                 continue;
             }
             r.reset(new Reader());
@@ -2864,6 +2935,7 @@ bool Interp::readRecord(Reader& r, std::string& out) {
 Ctl Interp::runActions(const std::vector<Rule>& rules) {
     for (size_t i = 0; i < rules.size(); ++i) {
         if (!rules[i].action) continue;
+        curLine_ = rules[i].line;
         Ctl c = exec(rules[i].action.get());
         if (c != Ctl::Normal) return c;
     }
@@ -2939,6 +3011,7 @@ bool Interp::nextMainRecord(std::string& out) {
 }
 
 Ctl Interp::runRule(const Rule& r) {
+    curLine_ = r.line;
     if (r.pat1) {
         if (r.pat2) {
             std::set<const Rule*>::iterator active = rangesActive_.find(&r);
@@ -2959,6 +3032,7 @@ Ctl Interp::runRule(const Rule& r) {
 void Interp::mainLoop() {
     std::string rec;
     for (;;) {
+        curLine_ = 0;  // reading input: no program line is running
         if (!nextMainRecord(rec)) break;
         setRecord(rec);
         Ctl c = Ctl::Normal;
@@ -2984,8 +3058,10 @@ void Interp::mainLoop() {
     }
 }
 
+// Output files and command pipes are closed before standard output is
+// flushed for the last time, so `print ... | "sort"' output comes out ahead
+// of buffered stdout text, the order gawk produces.
 void Interp::cleanup() {
-    std::fflush(stdout);
     for (std::map<std::string, std::FILE*>::iterator it = outFiles_.begin(); it != outFiles_.end();
          ++it)
         std::fclose(it->second);
@@ -3006,6 +3082,12 @@ void Interp::diag(const std::string& msg) {
     std::fflush(stdout);
     std::fprintf(stderr, "%s: %s\n", progName_.c_str(), msg.c_str());
 }
+
+std::string Interp::lineTag() const {
+    return curLine_ > 0 ? "line " + std::to_string(curLine_) + ": " : std::string();
+}
+
+void Interp::warn(const std::string& msg) { diag(lineTag() + "warning: " + msg); }
 
 int Interp::run(const Program& prog, const std::vector<std::string>& operands,
                 const std::vector<std::pair<std::string, std::string> >& assigns) {
@@ -3033,11 +3115,12 @@ int Interp::run(const Program& prog, const std::vector<std::string>& operands,
         } catch (ExitStmt&) {
         }
     } catch (Flow& f) {  // `next' or `nextfile' from a function called in BEGIN/END
-        diag(f.misuse);
+        diag(lineTag() + f.misuse);
         cleanup();
         return 2;
     } catch (AwkError& e) {
-        diag(e.msg);
+        // "mawk: line 12: division by zero": the statement that was running.
+        diag(lineTag() + e.msg);
         cleanup();
         return 2;
     }

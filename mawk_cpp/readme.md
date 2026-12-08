@@ -46,6 +46,7 @@ It is a single self-contained executable with no dependencies beyond the C++ sta
 - **Streaming input:** records are processed as soon as they arrive. Pipelines, `tail -f` and interactive input work, and memory use is set by the longest record, not by the size of the input.
 - **Robustness:**
   - deep recursion ends in an error message rather than a crash
+  - runtime errors and warnings name the program line they happened on (`mawk: line 12: division by zero`)
   - functions that delete the arrays they are working on are handled safely
   - NaN and infinity print the same way on every platform
 - **Windows support:**
@@ -177,7 +178,7 @@ mawk -f report.awk data.txt
 | `parser.cpp` | ~1120 | Recursive-descent parser that builds the syntax tree |
 | `interp.cpp` | ~3110 | Tree-walking interpreter, builtins, I/O, platform layer |
 | `regex.h` / `regex.cpp` | ~110 / ~700 | Regular-expression parser, compiler and Pike VM |
-| `regress.sh` | ~210 | Regression test script (POSIX shell) |
+| `regress.sh` | ~250 | Regression test script (POSIX shell) |
 
 ### From source text to output
 
@@ -305,7 +306,7 @@ The interpreter has been compared program by program with **gawk 5.2.1**: severa
 
 ## 8. Testing
 
-`regress.sh` is a POSIX shell script with 97 regression tests, one or more for every fix made to the interpreter. It covers:
+`regress.sh` is a POSIX shell script with 109 regression tests, one or more for every fix made to the interpreter. It covers:
 
 - parsing and the lexer
 - field splitting and record reading
@@ -314,6 +315,7 @@ The interpreter has been compared program by program with **gawk 5.2.1**: severa
 - `getline` and pipes
 - memory safety and deep recursion
 - the behaviours verified against gawk
+- the line numbers in runtime errors and warnings
 
 ```sh
 sh regress.sh ./mawk            # Linux / macOS
@@ -323,7 +325,7 @@ RUNNER=wine sh regress.sh mawk.exe   # a Windows build tested from Linux
 
 When the interpreter under test is a Windows build, the tests that depend on Unix commands (`cat`, `sleep`, a POSIX shell for `system()`) are skipped automatically.
 
-Tests marked **[beyond gawk]** check the deliberate differences listed above. When the script is pointed at gawk itself, those seven tests are expected to fail; all the others pass.
+Tests marked **[beyond gawk]** check the deliberate differences listed above. When the script is pointed at gawk itself, those seven tests are expected to fail, and so are the twelve line-number tests, because gawk writes `prog.awk:12:` rather than `line 12:`. All the others pass.
 
 ---
 
@@ -335,6 +337,26 @@ Tests marked **[beyond gawk]** check the deliberate differences listed above. Wh
 | `n` | The value given to `exit n`; a bare `exit` keeps any status set earlier |
 | `1` | Syntax error in the program (nothing has run yet) |
 | `2` | Fatal runtime error, for example an input file that cannot be opened, a bad dynamic regular expression, or `printf` running out of arguments |
+
+### Error messages
+
+Every message goes to standard error and starts with the program name. Messages about the program say which line of the program text they concern:
+
+```text
+mawk: syntax error at line 3: expected ')' (at })           # exit status 1, nothing ran
+mawk: line 7: division by zero                              # exit status 2
+mawk: line 2: warning: log: received negative argument -1   # the program carries on
+mawk: cannot open file `data.txt' for reading: No such file or directory
+```
+
+The parser records the line each statement and each rule starts on. While the program runs, the interpreter keeps track of the statement being executed, so a runtime error or warning names:
+
+- the line of the statement that failed. A statement split over several lines is reported by its first line.
+- inside a function, the line within the function, not the line of the call.
+- for a failing pattern (`$0 ~ r` with a bad expression in `r`), the line of the rule.
+- for a `while` or `for` loop, the loop's own line when the condition or the increment fails, even after the body has run.
+
+Messages about input files and other things outside the program text, such as the last example, have no line. Line numbers match gawk's in every case compared, and AwkIDE recognises this form and jumps to the line.
 
 ---
 

@@ -230,6 +230,7 @@ private:
     void parseFunction(Program& p);
     StmtPtr parseBlock();
     StmtPtr parseStmt();
+    StmtPtr parseStmtBody();
     StmtPtr parseSwitch();
     StmtPtr parsePrintStmt(bool isPrintf);
 
@@ -287,6 +288,7 @@ Program Parser::parseProgram() {
             adv();
             skipNL();
             Rule r;
+            r.line = t.line;
             if (t.type == T_BEGINFILE) block_ = BlkBeginFile;
             if (t.type == T_ENDFILE) block_ = BlkEndFile;
             r.action = parseBlock();
@@ -309,6 +311,7 @@ Program Parser::parseProgram() {
         }
 
         Rule r;
+        r.line = t.line;
         if (t.type == T_LBRACE) {
             r.action = parseBlock();
             p.main.push_back(std::move(r));
@@ -393,8 +396,10 @@ void Parser::parseFunction(Program& p) {
 
 StmtPtr Parser::parseBlock() {
     if (!at(T_LBRACE)) err("expected '{'");
+    const int line = peek().line;
     adv();
     StmtPtr s(new Stmt(StmtKind::Block));
+    s->line = line;
     for (;;) {
         skipSeps();
         if (at(T_RBRACE)) {
@@ -440,7 +445,15 @@ StmtPtr Parser::parsePrintStmt(bool isPrintf) {
     return s;
 }
 
+// Every statement records the line it starts on, for runtime messages.
 StmtPtr Parser::parseStmt() {
+    const int line = peek().line;
+    StmtPtr s = parseStmtBody();
+    if (s && s->line == 0) s->line = line;
+    return s;
+}
+
+StmtPtr Parser::parseStmtBody() {
     stackCheck();
     Token t = peek();
     switch (t.type) {
@@ -782,6 +795,12 @@ ExprPtr Parser::parseRel(bool noGT) {
         e->kids.push_back(std::move(l));
         e->kids.push_back(parseConcat(noGT));
         l = std::move(e);
+        // Comparisons are non-associative: `a < b < c' is a syntax error, as
+        // in gawk (write `(a < b) < c').
+        Tok n2 = type();
+        if ((n2 == T_LT || n2 == T_LE || n2 == T_GE || n2 == T_EQ || n2 == T_NE ||
+             (n2 == T_GT && !noGT)))
+            err("comparison operators cannot be chained");
     }
     return l;
 }
@@ -1003,6 +1022,13 @@ ExprPtr Parser::parsePrimary() {
             return e;
         }
         case T_RE: {
+            // A regexp constant is checked now, so a bad one is a syntax
+            // error (exit status 1) before anything runs, as in gawk.
+            try {
+                compileRegexProgram(t.text, false);
+            } catch (const std::runtime_error& ex) {
+                err(std::string("invalid regexp: ") + ex.what() + ": /" + t.text + "/");
+            }
             adv();
             ExprPtr e(new Expr(ExprKind::Regex));
             e->str = t.text;
@@ -1081,6 +1107,13 @@ ExprPtr Parser::parsePrimary() {
                     }
                 }
                 expect(T_RPAREN, "')'");
+            }
+            // sub()/gsub() store into their third argument, so it has to be
+            // something assignable (gawk rejects it at parse time).
+            if ((e->str == "sub" || e->str == "gsub") && e->kids.size() >= 3) {
+                const ExprKind k = e->kids[2]->kind;
+                if (k != ExprKind::Var && k != ExprKind::Field && k != ExprKind::Index)
+                    err(e->str + ": third argument is not a changeable object");
             }
             return e;
         }

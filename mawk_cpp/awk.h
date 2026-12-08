@@ -341,6 +341,7 @@ struct Stmt {
     std::string name;   // for-in variable, delete-whole-array name
     ExprPtr arrExpr;    // for-in array / delete target (a Var or Index chain)
     int redir = 0;      // 0, T_GT, T_APPEND, T_PIPE
+    int line = 0;       // source line the statement starts on (0: not recorded)
 
     explicit Stmt(StmtKind k) : kind(k) {}
 };
@@ -349,6 +350,7 @@ struct Rule {
     ExprPtr pat1;
     ExprPtr pat2;  // non-null for a range pattern
     StmtPtr action;
+    int line = 0;  // source line of the pattern (or of BEGIN, END, ...)
 };
 
 struct Function {
@@ -450,6 +452,10 @@ private:
 
     Value retVal_;       // set by `return', read by the caller
     int exitCode_ = 0;   // set by `exit expr'
+    // Source line of the statement (or rule pattern) being run, so runtime
+    // errors and warnings can say where they happened: "line 12: ...".
+    // 0 when no program text is running (e.g. while opening the next file).
+    int curLine_ = 0;
 
     std::string record_;
     std::vector<Value> fields_;  // 0-based; $1 is fields_[0]
@@ -599,6 +605,10 @@ private:
 
     // Writes "<progname>: <msg>" to stderr after flushing any pending output.
     void diag(const std::string& msg);
+    // "line N: " for the statement being run, or "" when there is none.
+    std::string lineTag() const;
+    // A runtime warning: "<progname>: line N: warning: <msg>".
+    void warn(const std::string& msg);
 
     void cleanup();
 };

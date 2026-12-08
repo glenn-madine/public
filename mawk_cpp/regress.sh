@@ -59,9 +59,10 @@ check "gsub leftmost" "X" "$(A 'BEGIN { s = "abcd"; gsub(/abcd|c/, "X", s); prin
 check "plain search unchanged" "3 2" "$(A 'BEGIN { match("xxab", /ab/); print RSTART, RLENGTH }' 2>&1)"
 check "regex FS" "a|b|c" "$(echo 'a::b:c' | A -F ':+' '{ print $1 "|" $2 "|" $3 }' 2>&1)"
 
-# 4. substr() with a start below 1 or a negative length.
-check "substr(s,0,2)"  "[h]"   "$(A 'BEGIN { print "[" substr("hello", 0, 2) "]" }' 2>&1)"
-check "substr(s,-1,3)" "[h]"   "$(A 'BEGIN { print "[" substr("hello", -1, 3) "]" }' 2>&1)"
+# 4. substr() with a start below 1 or a negative length.  gawk 5.2.1 moves
+#    the start up to 1 without shortening the length.
+check "substr(s,0,2)"  "[he]"  "$(A 'BEGIN { print "[" substr("hello", 0, 2) "]" }' 2>&1)"
+check "substr(s,-1,3)" "[hel]" "$(A 'BEGIN { print "[" substr("hello", -1, 3) "]" }' 2>&1)"
 check "substr(s,2,-1)" "[]"    "$(A 'BEGIN { print "[" substr("hello", 2, -1) "]" }' 2>&1)"
 check "substr(s,2)"    "[ello]" "$(A 'BEGIN { print "[" substr("hello", 2) "]" }' 2>&1)"
 check "substr(s,2,99)" "[ello]" "$(A 'BEGIN { print "[" substr("hello", 2, 99) "]" }' 2>&1)"
@@ -81,7 +82,8 @@ check "ternary: nothing on stdout" "" "$out"
 check "ternary: written to file" "a" "$(cat "$TMP/t.txt" 2>/dev/null)"
 check "comparison in parens" "1" "$(A 'BEGIN { print (2 > 1) }' 2>&1)"
 
-# 7. Paragraph mode (RS="") on CRLF input.
+# 7. Paragraph mode (RS="") on CRLF input.  [beyond gawk on Unix, which keeps
+#    the CRs; matches gawk on Windows, which reads text mode]
 check "paragraphs, CRLF" "2:a b|c" \
     "$(printf 'a\r\nb\r\n\r\nc\r\n' | A 'BEGIN { RS = "" } { n++; gsub(/\n/, " "); r = r (n > 1 ? "|" : "") $0 } END { print n ":" r }' 2>&1)"
 check "paragraphs, LF" "2:a b|c" \
@@ -89,7 +91,11 @@ check "paragraphs, LF" "2:a b|c" \
 check "paragraph mode, no CR left" "0" \
     "$(printf 'a\r\nb\r\n\r\nc\r\n' | A 'BEGIN { RS = "" } /\r/ { n++ } END { print n + 0 }' 2>&1)"
 
-echo "== round 2: crashes"
+# Tests marked [beyond gawk] check behaviour where this interpreter is
+# deliberately safer or more Windows-friendly than gawk 5.2.1, which crashes
+# or treats CR as data there.  They are expected to fail when the script is
+# pointed at gawk itself.
+echo "== round 2: crashes [beyond gawk]"
 check "fn deletes array holding its ref" "ok" \
     "$(A 'function f(x) { delete a; x[1] = 1; print "ok" } BEGIN { a[1][1] = 1; f(a[1]) }' 2>&1)"
 check "fn split()s array holding its ref" "ok" \
@@ -104,7 +110,7 @@ out=$(A 'function f(n) { return f(n+1) } BEGIN { f(1) }' 2>&1); rc=$?
 check "infinite recursion: message, not crash" "2:nested too deeply" "$rc:$(echo "$out" | grep -o 'nested too deeply')"
 check "regex (a?){20000}b" "1" "$(A 'BEGIN { print ("b" ~ /(a?){20000}b/) }' 2>&1)"
 deep=$(i=0; while [ $i -lt 2000 ]; do printf '('; i=$((i+1)); done; printf 'a'; i=0; while [ $i -lt 2000 ]; do printf ')'; i=$((i+1)); done)
-check "2000 nested regex groups: error" "2" "$(A "BEGIN { print (\"a\" ~ /$deep/) }" >/dev/null 2>&1; echo $?)"
+check "2000 nested regex groups" "1" "$(A "BEGIN { print (\"a\" ~ /$deep/) }" 2>&1)"
 
 echo "== round 2: evaluated once"
 check "a[i++] += 5" "2 1=5" "$(A 'BEGIN { i=1; a[i++] += 5; printf "%d", i; for (k in a) printf " %s=%s", k, a[k]; print "" }' 2>&1)"
@@ -114,7 +120,7 @@ check '$(i++) += 1' "2 11 20 30" "$(echo '10 20 30' | A '{ i=1; $(i++) += 1; pri
 check "split(s, a[i++])" "2 2" "$(A 'BEGIN { i=1; split("x y", a[i++]); print i, length(a[1]) }' 2>&1)"
 
 echo "== round 2: I/O"
-check "cmd | getline counts NR" "1 hi" "$(A 'BEGIN { "echo hi" | getline; print NR, $0 }' 2>&1)"
+check "cmd | getline leaves NR (as gawk)" "1 1 x" "$(echo a | A 'NR == 1 { "echo x" | getline; print NR, FNR, $0 }' 2>&1)"
 check "system() exit status" "3" "$(A 'BEGIN { print system("exit 3") }' 2>&1)"
 check 'system("") returns 0' "0" "$(A 'BEGIN { print system("") }' 2>&1)"
 check "close() on input pipe: status" "0 4" "$(A 'BEGIN { r = ("exit 4" | getline); print r, close("exit 4") }' 2>&1)"
@@ -145,14 +151,14 @@ echo "== round 2: fields and parsing"
 check 'RS="" + FS="," splits on newline' "4" "$(printf 'a,b\nc,d\n' | A 'BEGIN { RS = ""; FS = "," } { print NF }' 2>&1)"
 check 'RS="" + regex FS does not' "3" "$(printf 'a,b\nc,d\n' | A 'BEGIN { RS = ""; FS = ",+" } { print NF }' 2>&1)"
 out=$(A 'function foo(x) { return x*2 } BEGIN { print foo (3) }' 2>&1); rc=$?
-check "foo (3) with a space is an error" "2:called with space" "$rc:$(echo "$out" | grep -o 'called with space')"
+check "foo (3) with a space is an error" "1:called with space" "$rc:$(echo "$out" | grep -o 'called with space')"
 check "regex /[[:alpha:]/]/" "1 1 1" "$(A 'BEGIN { print ("/" ~ /[[:alpha:]/]/), ("a" ~ /[]a]/), ("]" ~ /[]a]/) }' 2>&1)"
 check "string backslash-newline" "abcd" "$(A 'BEGIN { print "ab\
 cd" }' 2>&1)"
 check "-v escape processing" "a|b" "$(A -v 'x=a\174b' 'BEGIN { print x }' 2>&1)"
-check "-Ft means tab" "b c" "$(printf 'a\tb c\n' | A -Ft '{ print $2 }' 2>&1)"
+check "-F '\\t' means tab" "b c" "$(printf 'a\tb c\n' | A -F '\t' '{ print $2 }' 2>&1)"
 check "operand assignment escapes" "1|2" "$(echo x | A '{ print v }' 'v=1\1742' - 2>&1)"
-check "--help on stdout" "yes" "$(A --help 2>/dev/null | grep -q usage && echo yes || echo no)"
+check "--help on stdout" "yes" "$(A --help 2>/dev/null | grep -qi usage && echo yes || echo no)"
 check "ARGV[0] is the program name" "$(basename "$AWK" .exe)" "$(A 'BEGIN { print ARGV[0] }' 2>&1)"
 check "extra function args: warning" "1 warning" \
     "$(A 'function f(a) { return a } BEGIN { print f(1, 2) }' 2>&1 | tr '\n' ' ' | sed 's/.*\(warning\).*\n*/\1/;s/^/1 /' | cut -c1-9)"
@@ -165,7 +171,7 @@ check "split() fourth argument" "3 - --" "$(A 'BEGIN { n = split("a-b--c", p, /-
 check "split() seps, default FS" "2 [  ][ ][  ]" "$(A 'BEGIN { n = split("  a b  ", p, " ", s); print n, "[" s[0] "][" s[1] "][" s[2] "]" }' 2>&1)"
 check "printf %5%" "[%]" "$(A 'BEGIN { printf "[%5%]\n" }' 2>&1)"
 check "printf %d 1e20" "100000000000000000000" "$(A 'BEGIN { printf "%d\n", 1e20 }' 2>&1)"
-check "printf %d NaN/Inf" "-nan|  inf|-inf" "$(A 'BEGIN { printf "%d|%5d|%x\n", log(-1), -log(0), log(0) }' 2>&1)"
+check "printf %d NaN/Inf" "-nan|+inf|-inf" "$(A 'BEGIN { printf "%d|%5d|%x\n", log(-1), -log(0), log(0) }' 2>/dev/null)"
 check "printf %x %u of -1" "ffffffffffffffff 18446744073709551615" "$(A 'BEGIN { printf "%x %u\n", -1, -1 }' 2>&1)"
 out=$(A 'BEGIN { printf "%s|%d\n", "a" }' 2>&1); rc=$?
 check "printf: too few args is fatal" "2:not enough arguments" "$rc:$(echo "$out" | grep -o 'not enough arguments')"
@@ -173,9 +179,68 @@ check "printf %s keeps NUL bytes" "3" "$(A 'BEGIN { printf "%s", "a\0b" }' | wc 
 check "printf widths and *" "ab   |   xy|   7|1  |" "$(A 'BEGIN { printf "%-5s|%5.2s|%*d|%-*d|\n", "ab", "xyz", 4, 7, 3, 1 }' 2>&1)"
 check "printf %'d (grouping flag)" "1234567" "$(A "BEGIN { printf \"%'d\\n\", 1234567 }" 2>&1)"
 check "printf %c" "Ah  z|" "$(A 'BEGIN { printf "%c%c%3c|\n", 65, "hello", "z" }' 2>&1)"
-check "CONVFMT = 5 does not hang" "0.5" "$(A 'BEGIN { CONVFMT = 5; x = 0.5; print (x "") }' 2>&1)"
+check "CONVFMT = 5 does not hang" "5" "$(A 'BEGIN { CONVFMT = 5; x = 0.5; print (x "") }' 2>&1)"
 out=$(echo x | A '{ print $(1e20) }' 2>&1); rc=$?
 check '$(1e20) is an error' "2" "$rc"
+
+echo "== round 3: differences found against gawk 5.2.1"
+check "-0 prints as 0" "0 0 0" "$(A 'BEGIN { print -0, int(-0.5), (-0.0 "") }' 2>&1)"
+check "infinity is signed" "+inf -inf" "$(A 'BEGIN { print -log(0), log(0) }' 2>&1)"
+check "log(-1) warns" "1" "$(A 'BEGIN { x = log(-1) }' 2>&1 | grep -c 'negative argument')"
+out=$(A 'BEGIN { x = 1 < 2 < 3 }' 2>&1); rc=$?
+check "chained comparison is a syntax error" "1" "$rc"
+check "(a < b) < c still works" "1" "$(A 'BEGIN { print ((1 < 2) < 3) }' 2>&1)"
+check "regex {,n} means {0,n}" "1 1 1" "$(A 'BEGIN { print ("ab" ~ /a{,2}b/), ("b" ~ /^a{,2}b$/), ("a{,}" ~ /a{,}/) }' 2>&1)"
+check '$3 = "c" before any input' "3 [  c]" "$(A 'BEGIN { $3 = "c"; print NF, "[" $0 "]" }' 2>&1)"
+out=$(A 'BEGIN { print ("a" ~ /a(/) }' 2>&1); rc=$?
+check "bad regexp constant: syntax error" "1" "$rc"
+out=$(A 'BEGIN { r = "a("; print ("a" ~ r) }' 2>&1); rc=$?
+check "bad dynamic regexp: runtime error" "2" "$rc"
+check "CONVFMT/OFMT accept %d" "3|3.70%|  003|  003" \
+    "$(A 'BEGIN { x = 3.7; CONVFMT = "%d"; a = x ""; CONVFMT = "%.2f%%"; b = x ""; CONVFMT = "%5.3d"; c = x ""; OFMT = "%d"; print a "|" b "|" c "|" x }' 2>&1)"
+out=$(A -v 1bad=2 'BEGIN { print "ran" }' 2>&1); rc=$?
+check "-v with an invalid name is fatal" "2" "$rc"
+check "NaN/Inf ignore printf width" "[+inf][-inf][      +inf]" "$(A 'BEGIN { printf "[%5d][%-6f][%10s]\n", -log(0), log(0), -log(0) }' 2>&1)"
+out=$(A 'BEGIN { gsub(/a/, "-", s = "aAa") }' 2>&1); rc=$?
+check "gsub() target must be assignable" "1" "$rc"
+if unix_only "pipe output precedes buffered stdout"; then
+    check "pipe output precedes buffered stdout" "a b after" \
+        "$(A 'BEGIN { print "b\na" | "sort"; print "after" }' 2>&1 | tr '\n' ' ' | sed 's/ $//')"
+fi
+
+# 4. Runtime errors and warnings name the source line ("mawk: line N: ...").
+echo "== round 4"
+# msg PROGRAM [ARGS...]: stderr with the "<progname>: " prefix removed.
+msg() { A "$@" 2>&1 >/dev/null </dev/null | sed 's/^[^ ]*: //'; }
+NL='
+'
+check "runtime error names its line" "line 3: division by zero" \
+    "$(msg "BEGIN {${NL}    x = 0${NL}    y = 1 / x${NL}}")"
+out=$(A "BEGIN {${NL}  y = 1 / 0${NL}}" 2>/dev/null); rc=$?
+check "runtime error still exits 2" "2" "$rc"
+check "error inside a function: the function's line" "line 2: division by zero" \
+    "$(msg "function f(a) {${NL}    return a / 0${NL}}${NL}BEGIN {${NL}    f(1)${NL}}")"
+check "after a call returns: the caller's line" "line 4: division by zero" \
+    "$(msg "function g() { return 0 }${NL}BEGIN {${NL}    x = g()${NL}    y = 1 / g()${NL}}")"
+check "while condition after the body ran" "line 2: division by zero" \
+    "$(msg "BEGIN {${NL}    while (1 / (2 - k)) {${NL}        k++${NL}    }${NL}}")"
+check "for increment after the body ran" "line 2: division by zero" \
+    "$(msg "BEGIN {${NL}    for (i = 0; i < 3; i += 1 / (1 - i)) {${NL}        n++${NL}    }${NL}}")"
+check "error in END names its line" "line 4: division by zero in \`%'" \
+    "$(msg "BEGIN { }${NL}END {${NL}    a = 1${NL}    b = a % 0${NL}}")"
+echo x > "$TMP/one.txt"
+check "error in a rule pattern: the rule's line" "line 2: invalid regexp: unbalanced (: /(/" \
+    "$(A "BEGIN { r = \"(\" }${NL}\$0 ~ r { print }" "$TMP/one.txt" 2>&1 >/dev/null | sed 's/^[^ ]*: //')"
+check "warning names its line" "line 2: warning: log: received negative argument -1" \
+    "$(msg "BEGIN {${NL}    x = log(-1)${NL}}")"
+check "warning in a function call: the function's line" \
+    "line 3: warning: function \`f' called with more arguments than declared" \
+    "$(msg "function f(a) { return a }${NL}BEGIN {${NL}    f(1, 2)${NL}}")"
+check "file errors outside the program have no line" \
+    "cannot open file \`$TMP/missing' for reading: No such file or directory" \
+    "$(A '{ print }' "$TMP/missing" 2>&1 >/dev/null | sed 's/^[^ ]*: //')"
+check "-f program file: same line numbers" "line 2: division by zero" \
+    "$(printf 'BEGIN {\n  y = 1 %% 1 / 0\n}\n' > "$TMP/p.awk"; A -f "$TMP/p.awk" 2>&1 >/dev/null </dev/null | sed 's/^[^ ]*: //')"
 
 echo
 echo "$pass passed, $fail failed, $skipped skipped"
