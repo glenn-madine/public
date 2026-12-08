@@ -1,0 +1,11 @@
+region,rep,units,unit_price
+North,Alice,12,19.99
+South,Bob,5,4.50
+North,Carol,8,19.99
+East,Dan,4,99.00
+South,Eve,14,4.50
+West,Frank,2,250.00
+North,Alice,6,19.99
+East,Grace,9,99.00
+South,Bob,3,4.50
+West,Heidi,1,250.00

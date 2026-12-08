@@ -1,0 +1,10 @@
+Awk is a small language for scanning text, one line at a time.
+A program is a list of pattern-action rules: each rule tries its pattern
+against the current record, and runs its action when the pattern matches.
+Awk reads a record, splits the record into fields, and moves on to the next.
+Fields are the words of a record; a record is a line unless the record
+separator says otherwise. The language has arrays, functions, regular
+expressions and printf, which is enough for most text reports.
+
+Reports are what awk does best: count words, total a column, summarise a
+log, join two files. Awk is small, awk is fast, and awk is everywhere.

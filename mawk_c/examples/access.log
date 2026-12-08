@@ -1,0 +1,13 @@
+10.0.0.7 - - [05/Dec/2026:10:14:02 +0000] "GET /index.html HTTP/1.1" 200 5124
+10.0.0.9 - - [05/Dec/2026:10:14:05 +0000] "GET /about.html HTTP/1.1" 200 2210
+10.0.0.7 - - [05/Dec/2026:10:14:09 +0000] "POST /login HTTP/2.0" 302 0
+10.0.0.12 - - [05/Dec/2026:10:14:11 +0000] "GET /index.html HTTP/1.1" 200 5124
+10.0.0.3 - - [05/Dec/2026:10:14:19 +0000] "GET /missing HTTP/1.1" 404 183
+10.0.0.9 - - [05/Dec/2026:10:14:23 +0000] "GET /about.html HTTP/1.1" 200 2210
+10.0.0.21 - - [05/Dec/2026:10:14:27 +0000] "HEAD /index.html HTTP/1.1" 200 0
+this line was written by something that is not a web server
+10.0.0.7 - - [05/Dec/2026:10:14:31 +0000] "GET /index.html HTTP/1.1" 500 99
+10.0.0.15 - - [05/Dec/2026:10:14:38 +0000] "GET /pricing HTTP/1.1" 301 0
+10.0.0.9 - - [05/Dec/2026:10:14:44 +0000] "GET /about.html HTTP/1.1" 200 2210
+10.0.0.3 - - [05/Dec/2026:10:14:51 +0000] "POST /login HTTP/2.0" 302 0
+10.0.0.30 - - [05/Dec/2026:10:14:57 +0000] "GET /index.html HTTP/1.1" 200 5124
