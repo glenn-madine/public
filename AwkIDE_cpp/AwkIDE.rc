@@ -1,0 +1,207 @@
+// AwkIDE.rc -- resources: icon, manifest, menu, accelerators, dialogs, version.
+
+#include <windows.h>
+#include <commctrl.h>
+#include "resource.h"
+
+LANGUAGE LANG_ENGLISH, SUBLANG_ENGLISH_US
+
+IDI_APP ICON "AwkIDE.ico"
+
+// Visual styles, per-monitor DPI awareness, Windows 10 compatibility.
+CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST "AwkIDE.manifest"
+
+/////////////////////////////////////////////////////////////////////////////
+// Menu (the Insert menu and Recent Files are added at run time)
+
+IDR_MAINMENU MENU
+BEGIN
+    POPUP "&File"
+    BEGIN
+        MENUITEM "&New\tCtrl+N",                 IDM_NEW
+        MENUITEM "&Open...\tCtrl+O",             IDM_OPEN
+        MENUITEM "&Save\tCtrl+S",                IDM_SAVE
+        MENUITEM "Save &As...\tCtrl+Shift+S",    IDM_SAVEAS
+        MENUITEM SEPARATOR
+        MENUITEM "Load &Input File...",          IDM_OPENINPUT
+        MENUITEM "Save In&put As...",            IDM_SAVEINPUT
+        MENUITEM "Save Ou&tput As...",           IDM_SAVEOUTPUT
+        MENUITEM SEPARATOR
+        MENUITEM "E&xit\tAlt+F4",                IDM_EXIT
+    END
+    POPUP "&Edit"
+    BEGIN
+        MENUITEM "&Undo\tCtrl+Z",                IDM_UNDO
+        MENUITEM "&Redo\tCtrl+Y",                IDM_REDO
+        MENUITEM SEPARATOR
+        MENUITEM "Cu&t\tCtrl+X",                 IDM_CUT
+        MENUITEM "&Copy\tCtrl+C",                IDM_COPY
+        MENUITEM "&Paste\tCtrl+V",               IDM_PASTE
+        MENUITEM "Select &All\tCtrl+A",          IDM_SELECTALL
+        MENUITEM SEPARATOR
+        MENUITEM "&Find...\tCtrl+F",             IDM_FIND
+        MENUITEM "Find &Next\tF3",               IDM_FINDNEXT
+        MENUITEM "R&eplace...\tCtrl+H",          IDM_REPLACE
+        MENUITEM "&Go To Line...\tCtrl+G",       IDM_GOTO
+        MENUITEM SEPARATOR
+        MENUITEM "Toggle C&omment\tCtrl+/",      IDM_COMMENT
+    END
+    POPUP "&Run"
+    BEGIN
+        MENUITEM "&Run\tF5",                     IDM_RUN
+        MENUITEM "&Stop\tShift+F5",              IDM_STOP
+        MENUITEM SEPARATOR
+        MENUITEM "Run &Options...\tF6",          IDM_RUNOPTS
+        MENUITEM SEPARATOR
+        MENUITEM "Clear O&utput",                IDM_CLEAROUTPUT
+        MENUITEM "Clear &Messages",              IDM_CLEARMESSAGES
+        MENUITEM SEPARATOR
+        MENUITEM "Interpreter &Version",         IDM_INTERPVERSION
+        MENUITEM "Interpreter &Help",            IDM_INTERPHELP
+    END
+    POPUP "&Tools"
+    BEGIN
+        MENUITEM "&Settings...",                 IDM_SETTINGS
+        MENUITEM "Open Settings &Folder",        IDM_STORAGE
+        MENUITEM SEPARATOR
+        MENUITEM "Go to &Program\tCtrl+1",       IDM_FOCUSEDITOR
+        MENUITEM "Go to &Input\tCtrl+2",         IDM_FOCUSINPUT
+        MENUITEM "Go to &Output\tCtrl+3",        IDM_FOCUSOUTPUT
+    END
+    POPUP "&Help"
+    BEGIN
+        MENUITEM "awk &Reference\tF1",           IDM_REFERENCE
+        MENUITEM SEPARATOR
+        MENUITEM "&About AwkIDE",                IDM_ABOUT
+    END
+END
+
+/////////////////////////////////////////////////////////////////////////////
+// Keyboard shortcuts (Ctrl+Z/Y/X/C/V/A are handled by the edit panes)
+
+IDR_ACCEL ACCELERATORS
+BEGIN
+    "N",        IDM_NEW,          VIRTKEY, CONTROL
+    "O",        IDM_OPEN,         VIRTKEY, CONTROL
+    "S",        IDM_SAVE,         VIRTKEY, CONTROL
+    "S",        IDM_SAVEAS,       VIRTKEY, CONTROL, SHIFT
+    "F",        IDM_FIND,         VIRTKEY, CONTROL
+    VK_F3,      IDM_FINDNEXT,     VIRTKEY
+    "H",        IDM_REPLACE,      VIRTKEY, CONTROL
+    "G",        IDM_GOTO,         VIRTKEY, CONTROL
+    0xBF,       IDM_COMMENT,      VIRTKEY, CONTROL
+    VK_DIVIDE,  IDM_COMMENT,      VIRTKEY, CONTROL
+    VK_F5,      IDM_RUN,          VIRTKEY
+    VK_F5,      IDM_STOP,         VIRTKEY, SHIFT
+    VK_F6,      IDM_RUNOPTS,      VIRTKEY
+    VK_F1,      IDM_REFERENCE,    VIRTKEY
+    "1",        IDM_FOCUSEDITOR,  VIRTKEY, CONTROL
+    "2",        IDM_FOCUSINPUT,   VIRTKEY, CONTROL
+    "3",        IDM_FOCUSOUTPUT,  VIRTKEY, CONTROL
+END
+
+/////////////////////////////////////////////////////////////////////////////
+// Dialogs
+
+IDD_RUNOPTS DIALOGEX 0, 0, 330, 286
+STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Run Options"
+FONT 9, "Segoe UI", 400, 0, 0x1
+BEGIN
+    LTEXT           "Field separator (-F):", -1, 10, 11, 80, 8
+    EDITTEXT        IDC_FS, 92, 9, 70, 13, ES_AUTOHSCROLL
+    LTEXT           "Blank for the default (runs of blanks). \\t is a tab.", -1, 168, 11, 155, 8
+    LTEXT           "Variables (-v), one name=value per line:", -1, 10, 30, 250, 8
+    EDITTEXT        IDC_VARS, 10, 40, 310, 34, ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | WS_VSCROLL
+    LTEXT           "Extra interpreter options (placed before the program), e.g. --posix:", -1, 10, 80, 300, 8
+    EDITTEXT        IDC_OPTS, 10, 90, 310, 13, ES_AUTOHSCROLL
+    LTEXT           "Extra operands (placed after the program, before the input), e.g. n=5:", -1, 10, 108, 300, 8
+    EDITTEXT        IDC_OPERANDS, 10, 118, 310, 13, ES_AUTOHSCROLL
+    GROUPBOX        "Input", -1, 10, 137, 310, 94
+    AUTORADIOBUTTON "Use the text in the &Input pane", IDC_IN_PANE, 18, 149, 200, 10, WS_GROUP | WS_TABSTOP
+    AUTORADIOBUTTON "Use these &files (one per line):", IDC_IN_FILES, 18, 161, 200, 10
+    AUTORADIOBUTTON "&No input (standard input is empty)", IDC_IN_NONE, 18, 173, 200, 10
+    EDITTEXT        IDC_FILES, 18, 187, 240, 36, ES_MULTILINE | ES_AUTOVSCROLL | ES_AUTOHSCROLL | ES_WANTRETURN | WS_VSCROLL | WS_GROUP
+    PUSHBUTTON      "&Add Files...", IDC_ADDFILES, 264, 187, 50, 14
+    LTEXT           "Working folder (blank = the program's folder):", -1, 10, 238, 250, 8
+    EDITTEXT        IDC_WORKDIR, 10, 248, 254, 13, ES_AUTOHSCROLL
+    PUSHBUTTON      "&Browse...", IDC_BROWSEDIR, 270, 247, 50, 14
+    DEFPUSHBUTTON   "OK", IDOK, 214, 266, 50, 14
+    PUSHBUTTON      "Cancel", IDCANCEL, 270, 266, 50, 14
+END
+
+IDD_SETTINGS DIALOGEX 0, 0, 320, 170
+STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Settings"
+FONT 9, "Segoe UI", 400, 0, 0x1
+BEGIN
+    LTEXT           "Interpreter (mawk.exe, gawk.exe or awk.exe; blank = find it):", -1, 10, 10, 300, 8
+    EDITTEXT        IDC_INTERP, 10, 20, 196, 13, ES_AUTOHSCROLL
+    PUSHBUTTON      "&Browse...", IDC_BROWSEINTERP, 210, 19, 50, 14
+    PUSHBUTTON      "&Detect", IDC_DETECT, 264, 19, 46, 14
+    LTEXT           "", IDC_INTERPINFO, 10, 37, 300, 16
+    LTEXT           "Editor font:", -1, 10, 61, 60, 8
+    LTEXT           "", IDC_FONTNAME, 72, 61, 150, 8
+    PUSHBUTTON      "&Choose...", IDC_CHOOSEFONT, 230, 58, 50, 14
+    LTEXT           "Tab width:", -1, 10, 81, 60, 8
+    EDITTEXT        IDC_TABWIDTH, 72, 79, 30, 13, ES_NUMBER
+    AUTOCHECKBOX    "Insert &spaces instead of tab characters", IDC_USESPACES, 110, 80, 200, 10
+    AUTOCHECKBOX    "C&lear the output before each run", IDC_CLEAROUT, 10, 102, 260, 10
+    AUTOCHECKBOX    "Sa&ve the program before each run", IDC_SAVEBEFORE, 10, 116, 260, 10
+    AUTOCHECKBOX    "After a failed run, &jump to the first error line", IDC_AUTOJUMP, 10, 130, 260, 10
+    DEFPUSHBUTTON   "OK", IDOK, 204, 150, 50, 14
+    PUSHBUTTON      "Cancel", IDCANCEL, 260, 150, 50, 14
+END
+
+IDD_GOTO DIALOGEX 0, 0, 170, 56
+STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Go To Line"
+FONT 9, "Segoe UI", 400, 0, 0x1
+BEGIN
+    LTEXT           "Line number:", -1, 10, 12, 50, 8
+    EDITTEXT        IDC_LINE, 64, 10, 96, 13, ES_NUMBER
+    DEFPUSHBUTTON   "OK", IDOK, 56, 34, 50, 14
+    PUSHBUTTON      "Cancel", IDCANCEL, 110, 34, 50, 14
+END
+
+IDD_ABOUT DIALOGEX 0, 0, 250, 132
+STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "About AwkIDE"
+FONT 9, "Segoe UI", 400, 0, 0x1
+BEGIN
+    ICON            IDI_APP, -1, 12, 12, 21, 20
+    LTEXT           "", IDC_ABOUTTEXT, 44, 12, 196, 94
+    DEFPUSHBUTTON   "OK", IDOK, 190, 112, 50, 14
+END
+
+/////////////////////////////////////////////////////////////////////////////
+// Version
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION 1,0,0,0
+ PRODUCTVERSION 1,0,0,0
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", "Glenn Madine"
+            VALUE "FileDescription", "AwkIDE - an IDE for awk programs"
+            VALUE "FileVersion", "1.0.0"
+            VALUE "InternalName", "AwkIDE"
+            VALUE "LegalCopyright", "Glenn Madine"
+            VALUE "OriginalFilename", "AwkIDE.exe"
+            VALUE "ProductName", "AwkIDE"
+            VALUE "ProductVersion", "1.0.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END
