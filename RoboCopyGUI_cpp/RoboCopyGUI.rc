@@ -1,0 +1,52 @@
+// RoboCopyGUI.rc - resources for RoboCopyGUI.exe
+// Version numbers and product strings come from RoboCopyGUI_version.h.
+#include <windows.h>
+#include "RoboCopyGUI_version.h"
+
+// ---------------------------------------------------------------------------
+// Icon. The first icon in the file is the one Explorer shows for the exe.
+// ---------------------------------------------------------------------------
+101 ICON "RoboCopyGUI.ico"   // IDI_APPICON in RoboCopyGUI.cpp
+
+// ---------------------------------------------------------------------------
+// Application manifest: resource ID 1 (CREATEPROCESS_MANIFEST_RESOURCE_ID),
+// type 24 (RT_MANIFEST). Link with /MANIFEST:NO so the linker doesn't add a second one.
+// ---------------------------------------------------------------------------
+1 24 "RoboCopyGUI.manifest"
+
+// ---------------------------------------------------------------------------
+// Version information (Properties > Details; SCCM/Intune file-version detection)
+// ---------------------------------------------------------------------------
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION     APP_VER_MAJOR,APP_VER_MINOR,APP_VER_PATCH,APP_VER_BUILD
+ PRODUCTVERSION  APP_VER_MAJOR,APP_VER_MINOR,APP_VER_PATCH,APP_VER_BUILD
+ FILEFLAGSMASK   VS_FFI_FILEFLAGSMASK
+#ifdef _DEBUG
+ FILEFLAGS       VS_FF_DEBUG
+#else
+ FILEFLAGS       0x0L
+#endif
+ FILEOS          VOS_NT_WINDOWS32
+ FILETYPE        VFT_APP
+ FILESUBTYPE     VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"    // U.S. English, Unicode
+        BEGIN
+            VALUE "CompanyName",      APP_AUTHOR_A
+            VALUE "FileDescription",  APP_DESCRIPTION_A
+            VALUE "FileVersion",      APP_VER_STRING_FULL
+            VALUE "InternalName",     APP_NAME_A
+            VALUE "LegalCopyright",   APP_COPYRIGHT_A
+            VALUE "OriginalFilename", APP_EXE_A
+            VALUE "ProductName",      APP_NAME_A
+            VALUE "ProductVersion",   APP_VER_STRING_FULL
+            VALUE "Comments",         "Win32 front-end for robocopy.exe"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END
