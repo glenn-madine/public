@@ -38,6 +38,8 @@
 #include <shellapi.h>
 #include <richedit.h>
 #include <uxtheme.h>
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <string>
 #include <vector>
 #include <set>
@@ -57,6 +59,7 @@
 #pragma comment(lib, "comdlg32.lib")
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "uxtheme.lib")
+#pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "user32.lib")
 #pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
@@ -66,6 +69,7 @@
 enum {
     IDC_LIST = 100, IDC_DETAIL, IDC_FILTER, IDC_LEVEL, IDC_COMP, IDC_HILITE, IDC_CLEAR, IDC_TAILCHK,
     IDC_STATUS, IDC_LBL1, IDC_LBL2, IDC_LBL3, IDC_TAB,
+    IDC_LBL_REMOTE, IDC_REMOTE, IDC_REMOTE_TEST, IDC_REMOTE_OPEN, IDC_REMOTE_RESULT,
     IDM_OPEN = 200, IDM_ADD, IDM_RELOAD, IDM_EXIT,
     IDM_COPY = 210, IDM_SELALL, IDM_FIND, IDM_NEXTERR, IDM_PREVERR, IDM_NEXTMILE, IDM_CLEARF,
     IDM_TAIL = 220, IDM_DARK, IDM_UTC, IDM_KEYWORDS,
@@ -74,6 +78,7 @@ enum {
     IDM_OPENMERGED = 250, IDM_CLOSETAB, IDM_CLOSEOTHERS, IDM_CLOSEALL, IDM_NEXTTAB, IDM_PREVTAB, IDM_COPYPATH, IDM_RELOADTAB,
 };
 enum { TMR_FILTER = 1, TMR_TAIL = 2, TMR_DETAIL = 3 };
+static const UINT WM_APP_REMOTE_DONE = WM_APP + 1;   // background connection test finished
 enum { COL_LINE, COL_TIME, COL_DELTA, COL_TYPE, COL_COMP, COL_THREAD, COL_MSG, COL_SOURCE, COL_FILE, COL_COUNT };
 
 static const int64_t NO_TIME = INT64_MIN;
@@ -131,6 +136,7 @@ static const Theme DARK = {
 static HINSTANCE g_hInst;
 static HWND g_hMain, g_hList, g_hDetail, g_hFilter, g_hLevel, g_hComp, g_hHilite, g_hClear, g_hTailChk, g_hStatus;
 static HWND g_hLbl1, g_hLbl2, g_hLbl3, g_hTab;
+static HWND g_hLblRemote, g_hRemote, g_hRemoteTest, g_hRemoteOpen, g_hRemoteResult;
 static HFONT g_fUI, g_fList, g_fListBold, g_fMono;
 static HACCEL g_hAccel;
 static int g_dpi = 96;
@@ -803,7 +809,14 @@ static int DocIndex(const Doc* d) {
 static std::wstring TabLabel(const Doc* d) {
     std::wstring s;
     if (d->files.empty()) s = L"(empty)";
-    else if (d->files.size() == 1) s = FileNameOf(d->files[0].path);
+    else if (d->files.size() == 1) {
+        s = FileNameOf(d->files[0].path);
+        const std::wstring& p = d->files[0].path;     // \\PC01\C$\... -> "AppEnforce.log - PC01"
+        if (p.size() > 2 && p[0] == L'\\' && p[1] == L'\\') {
+            size_t e = p.find(L'\\', 2);
+            s += L" - " + p.substr(2, e == std::wstring::npos ? std::wstring::npos : e - 2);
+        }
+    }
     else s = FileNameOf(d->files[0].path) + Fmt(L" +%d merged", (int)d->files.size() - 1);
     if (d->updated) s += L"  \x25CF";   // dot = new lines arrived while in the background
     return s;
@@ -1165,12 +1178,14 @@ static void OpenFiles(const std::vector<std::wstring>& rawPaths, OpenMode mode) 
     FinishLoad(newTab);
 }
 
-static void DoOpenDialog(OpenMode mode) {
+static void DoOpenDialog(OpenMode mode, const wchar_t* initialDir = nullptr) {
     std::vector<wchar_t> buf(65536, 0);
     OPENFILENAMEW ofn{}; ofn.lStructSize = sizeof ofn; ofn.hwndOwner = g_hMain;
+    ofn.lpstrInitialDir = initialDir;
     ofn.lpstrFilter = L"Log files (*.log;*.lo_)\0*.log;*.lo_\0All files (*.*)\0*.*\0";
     ofn.lpstrFile = buf.data(); ofn.nMaxFile = (DWORD)buf.size();
-    ofn.lpstrTitle = mode == OPEN_NEW_TABS ? L"Open log file(s) - each opens in its own tab"
+    ofn.lpstrTitle = initialDir ? L"Open remote log file(s) - each opens in its own tab"
+                   : mode == OPEN_NEW_TABS ? L"Open log file(s) - each opens in its own tab"
                    : mode == OPEN_MERGED_TAB ? L"Open logs merged into ONE tab (one timeline)"
                    : L"Add log file(s) to the current tab (merge)";
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_ALLOWMULTISELECT | OFN_EXPLORER | OFN_HIDEREADONLY | OFN_NOCHANGEDIR;
@@ -1502,6 +1517,9 @@ static void ApplyTheme() {
     SetWindowTheme(g_hLevel, cfd, nullptr);
     SetWindowTheme(g_hComp, cfd, nullptr);
     SetWindowTheme(g_hClear, g_dark ? L"DarkMode_Explorer" : nullptr, nullptr);
+    SetWindowTheme(g_hRemote, cfd, nullptr);
+    SetWindowTheme(g_hRemoteTest, g_dark ? L"DarkMode_Explorer" : nullptr, nullptr);
+    SetWindowTheme(g_hRemoteOpen, g_dark ? L"DarkMode_Explorer" : nullptr, nullptr);
     for (HWND chk : { g_hHilite, g_hTailChk })   // themed check boxes ignore text colours: use classic look in dark mode
         g_dark ? SetWindowTheme(chk, L"", L"") : SetWindowTheme(chk, nullptr, nullptr);
     g_dark ? SetWindowTheme(g_hStatus, L"", L"") : SetWindowTheme(g_hStatus, nullptr, nullptr);
@@ -1538,7 +1556,14 @@ static void Layout() {
     place(g_hClear, S(100));
     place(g_hTailChk, S(70));
 
-    int tabY = S(36), tabH = S(28);
+    y = S(36); x = S(8);                              // second row: Remote SCCM Logs
+    place(g_hLblRemote, S(112), S(4));
+    place(g_hRemote, S(220));
+    place(g_hRemoteTest, S(120));
+    place(g_hRemoteOpen, S(70));
+    MoveWindow(g_hRemoteResult, x + S(4), y + S(4), std::max((int)rc.right - x - S(12), S(50)), h, TRUE);
+
+    int tabY = S(66), tabH = S(28);
     MoveWindow(g_hTab, 0, tabY, rc.right, tabH, TRUE);
     ShowWindow(g_hTab, g_docs.empty() ? SW_HIDE : SW_SHOW);
     g_topH = g_docs.empty() ? tabY : tabY + tabH; g_splitH = S(6);
@@ -1683,6 +1708,121 @@ static LRESULT CALLBACK TabSubclassProc(HWND h, UINT msg, WPARAM wp, LPARAM lp, 
 
 static int g_menuTab = -1;   // tab the right-click menu was opened on
 
+// ------------------------------------------------------------------ remote computer logs
+// "Remote SCCM Logs": test that \\<computer>\C$\Windows\CCM\Logs can be reached, then open logs from it.
+// The test runs on a worker thread: an unreachable computer can take 20+ seconds to time out over SMB,
+// and the window must stay responsive meanwhile. Steps, each with its own plain-language failure:
+//   1. the name resolves   2. TCP port 445 (file sharing) answers within 3 s   3. the folder can be read
+enum RemoteState { REMOTE_IDLE, REMOTE_TESTING, REMOTE_OK, REMOTE_FAILED };
+static RemoteState g_remoteState = REMOTE_IDLE;
+static LONG g_remoteRequest = 0;          // id of the latest test; results of older tests are ignored
+static std::wstring g_remotePath;         // folder that passed the test
+
+struct RemoteResult { LONG id; bool ok; std::wstring path, message; };
+struct RemoteJob { HWND hwnd; LONG id; std::wstring computer; };
+
+// "\\PC01\", " pc01 " -> "PC01". Empty if the text is not a usable computer name / address.
+static std::wstring CleanComputerName(const std::wstring& raw) {
+    std::wstring s = Trim(raw);
+    while (!s.empty() && (s[0] == L'\\' || s[0] == L'/')) s.erase(0, 1);
+    while (!s.empty() && (s.back() == L'\\' || s.back() == L'/')) s.pop_back();
+    for (wchar_t c : s) if (c == L'\\' || c == L'/' || iswspace(c) || wcschr(L"\"*?<>|", c)) return L"";
+    return s;
+}
+
+static std::wstring RemoteLogsPath(const std::wstring& computer) {
+    return L"\\\\" + computer + L"\\C$\\Windows\\CCM\\Logs";
+}
+
+// TCP connect to port 445 with a short timeout, so an offline computer fails in seconds.
+static int ProbeSmbPort(const std::wstring& computer, std::wstring& why) {
+    static bool started = false;
+    if (!started) { WSADATA w; if (WSAStartup(MAKEWORD(2, 2), &w) != 0) { why = L"Networking could not be started."; return -1; } started = true; }
+    ADDRINFOW hints{}; hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM; hints.ai_protocol = IPPROTO_TCP;
+    ADDRINFOW* res = nullptr;
+    if (GetAddrInfoW(computer.c_str(), L"445", &hints, &res) != 0 || !res) {
+        why = L"Computer name not found (DNS could not resolve \"" + computer + L"\")."; return -1;
+    }
+    bool reached = false;
+    for (ADDRINFOW* a = res; a && !reached; a = a->ai_next) {
+        SOCKET sk = socket(a->ai_family, a->ai_socktype, a->ai_protocol);
+        if (sk == INVALID_SOCKET) continue;
+        u_long nb = 1; ioctlsocket(sk, FIONBIO, &nb);
+        connect(sk, a->ai_addr, (int)a->ai_addrlen);
+        fd_set wr, ex; FD_ZERO(&wr); FD_ZERO(&ex); FD_SET(sk, &wr); FD_SET(sk, &ex);
+        timeval tv{ 3, 0 };
+        if (select(0, nullptr, &wr, &ex, &tv) > 0 && FD_ISSET(sk, &wr)) {
+            int err = 0, len = sizeof err;
+            getsockopt(sk, SOL_SOCKET, SO_ERROR, (char*)&err, &len);
+            reached = (err == 0);
+        }
+        closesocket(sk);
+    }
+    FreeAddrInfoW(res);
+    if (!reached) { why = L"No answer on port 445 (file sharing): the computer is offline, or a firewall blocks it."; return -1; }
+    return 0;
+}
+
+static DWORD WINAPI RemoteTestThread(void* param) {
+    RemoteJob* job = (RemoteJob*)param;
+    auto* r = new RemoteResult{ job->id, false, RemoteLogsPath(job->computer), L"" };
+    std::wstring why;
+    if (ProbeSmbPort(job->computer, why) == 0) {
+        DWORD attr = GetFileAttributesW(r->path.c_str());
+        if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) {
+            WIN32_FIND_DATAW fd; HANDLE fh = FindFirstFileW((r->path + L"\\*.log").c_str(), &fd);   // can we list it?
+            if (fh != INVALID_HANDLE_VALUE) { FindClose(fh); r->ok = true; r->message = L"Connected"; }
+            else if (GetLastError() == ERROR_FILE_NOT_FOUND) { r->ok = true; r->message = L"Connected (no .log files yet)"; }
+            else r->message = L"The folder exists but can't be listed: " + Trim(FormatMsgFrom(FORMAT_MESSAGE_FROM_SYSTEM, nullptr, GetLastError()));
+        } else {
+            DWORD e = attr == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_DIRECTORY;
+            switch (e) {
+            case ERROR_ACCESS_DENIED: case ERROR_LOGON_FAILURE: case ERROR_ACCOUNT_RESTRICTION:
+                r->message = L"Access denied: your account needs administrator rights on the remote computer (C$ is an admin share)."; break;
+            case ERROR_BAD_NET_NAME:
+                r->message = L"The C$ admin share is not available on the remote computer."; break;
+            case ERROR_FILE_NOT_FOUND: case ERROR_PATH_NOT_FOUND: case ERROR_DIRECTORY:
+                r->message = L"C:\\Windows\\CCM\\Logs was not found: the ConfigMgr client may not be installed."; break;
+            case ERROR_BAD_NETPATH:
+                r->message = L"The network path was not found (file sharing may be turned off)."; break;
+            default:
+                r->message = Trim(FormatMsgFrom(FORMAT_MESSAGE_FROM_SYSTEM, nullptr, e));
+                if (r->message.empty()) r->message = Fmt(L"Error %lu", e);
+            }
+        }
+    } else r->message = why;
+    if (!PostMessageW(job->hwnd, WM_APP_REMOTE_DONE, 0, (LPARAM)r)) delete r;   // window already closed
+    delete job;
+    return 0;
+}
+
+static void SetRemoteState(RemoteState st, const std::wstring& text) {
+    g_remoteState = st;
+    SetWindowTextW(g_hRemoteResult, text.c_str());
+    EnableWindow(g_hRemoteOpen, st == REMOTE_OK);
+    EnableWindow(g_hRemoteTest, st != REMOTE_TESTING);
+    InvalidateRect(g_hRemoteResult, nullptr, TRUE);
+}
+
+static void StartRemoteTest() {
+    std::wstring computer = CleanComputerName(GetText(g_hRemote));
+    if (computer.empty()) { SetRemoteState(REMOTE_FAILED, L"Enter a computer name or IP address."); return; }
+    LONG id = InterlockedIncrement(&g_remoteRequest);
+    SetRemoteState(REMOTE_TESTING, L"Testing \\\\" + computer + L" ...");
+    auto* job = new RemoteJob{ g_hMain, id, computer };
+    HANDLE th = CreateThread(nullptr, 0, RemoteTestThread, job, 0, nullptr);
+    if (th) CloseHandle(th);
+    else { delete job; SetRemoteState(REMOTE_FAILED, L"Could not start the test."); }
+}
+
+static void OnRemoteTestDone(RemoteResult* r) {
+    if (r->id == g_remoteRequest) {                        // ignore a test for a name that has since changed
+        if (r->ok) g_remotePath = r->path;
+        SetRemoteState(r->ok ? REMOTE_OK : REMOTE_FAILED, r->ok ? r->message + L":  " + r->path : r->message);
+    }
+    delete r;
+}
+
 // ------------------------------------------------------------------ settings (%USERPROFILE%\CMLogView\CMLogView.json)
 // Small, flat JSON file. Missing or unreadable keys fall back to the defaults below, so the file
 // can be hand-edited or deleted safely (it is recreated with defaults on the next start).
@@ -1691,6 +1831,7 @@ struct Settings {
     bool tail = true;               // tail is ON by default
     bool utcTimes = false;
     bool tintKeywordRows = true;
+    std::wstring remoteComputer;    // last name typed in "Remote SCCM Logs"
     int  windowX = -1, windowY = -1; // -1 = let Windows choose the position
     int  windowWidth = 1400, windowHeight = 850;
     bool maximized = false;
@@ -1740,7 +1881,16 @@ static bool WriteSettingsFile(const Settings& st) {
     for (size_t i = 0; i < st.columnWidths.size(); ++i) cols += (i ? ", " : "") + std::to_string(st.columnWidths[i]);
     std::string order;
     for (size_t i = 0; i < st.columnOrder.size(); ++i) order += (i ? ", " : "") + std::to_string(st.columnOrder[i]);
-    char buf[2048];
+    // computer name: UTF-8 with JSON escapes for \ and "  (names longer than 255 characters are cut)
+    std::string remote;
+    {
+        std::wstring w = st.remoteComputer.substr(0, 255);
+        int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+        std::string u(n > 0 ? n : 0, '\0');
+        if (n > 0) WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), &u[0], n, nullptr, nullptr);
+        for (char c : u) { if (c == '\\' || c == '"') remote += '\\'; if ((unsigned char)c >= 0x20) remote += c; }
+    }
+    char buf[4096];
     snprintf(buf, sizeof buf,
         "{\r\n"
         "  \"version\": 2,\r\n"
@@ -1748,6 +1898,7 @@ static bool WriteSettingsFile(const Settings& st) {
         "  \"tail\": %s,\r\n"
         "  \"utcTimes\": %s,\r\n"
         "  \"tintKeywordRows\": %s,\r\n"
+        "  \"remoteComputer\": \"%s\",\r\n"
         "  \"windowX\": %d,\r\n"
         "  \"windowY\": %d,\r\n"
         "  \"windowWidth\": %d,\r\n"
@@ -1758,7 +1909,7 @@ static bool WriteSettingsFile(const Settings& st) {
         "  \"columnOrder\": [%s]\r\n"
         "}\r\n",
         st.darkTheme ? "true" : "false", st.tail ? "true" : "false", st.utcTimes ? "true" : "false",
-        st.tintKeywordRows ? "true" : "false", st.windowX, st.windowY, st.windowWidth, st.windowHeight,
+        st.tintKeywordRows ? "true" : "false", remote.c_str(), st.windowX, st.windowY, st.windowWidth, st.windowHeight,
         st.maximized ? "true" : "false", st.detailPaneHeight, cols.c_str(), order.c_str());
     CreateDirectoryW(SettingsDir().c_str(), nullptr);
     // write to a temp file and swap it in, so a crash mid-write never leaves a half-written file
@@ -1788,6 +1939,16 @@ static void LoadSettings() {
     JsonBool(j, "tail", g_set.tail);
     JsonBool(j, "utcTimes", g_set.utcTimes);
     JsonBool(j, "tintKeywordRows", g_set.tintKeywordRows);
+    {
+        std::string t;   // JsonGet stops at the first quote, so an escaped quote ends it early: names never contain quotes
+        if (JsonGet(j, "remoteComputer", t)) {
+            std::string u; for (size_t i = 0; i < t.size(); ++i) { if (t[i] == '\\' && i + 1 < t.size()) ++i; u += t[i]; }
+            int n = MultiByteToWideChar(CP_UTF8, 0, u.c_str(), (int)u.size(), nullptr, 0);
+            std::wstring w(n > 0 ? n : 0, L'\0');
+            if (n > 0) MultiByteToWideChar(CP_UTF8, 0, u.c_str(), (int)u.size(), &w[0], n);
+            g_set.remoteComputer = w;
+        }
+    }
     JsonInt(j, "windowX", g_set.windowX);
     JsonInt(j, "windowY", g_set.windowY);
     JsonInt(j, "windowWidth", g_set.windowWidth);
@@ -1812,6 +1973,7 @@ static void LoadSettings() {
 // Capture the current state of the window and save it.
 static void SaveSettings() {
     g_set.darkTheme = g_dark; g_set.tail = g_tail; g_set.utcTimes = g_utc; g_set.tintKeywordRows = g_keywords;
+    if (g_hRemote) g_set.remoteComputer = CleanComputerName(GetText(g_hRemote));
     if (g_hMain && IsWindow(g_hMain)) {
         WINDOWPLACEMENT wp{ sizeof wp };
         if (GetWindowPlacement(g_hMain, &wp)) {
@@ -1859,7 +2021,8 @@ static void CreateAndApplyFonts() {
     g_fListBold = mk(9, FW_BOLD, L"Segoe UI");
     g_fMono = mk(10, FW_NORMAL, L"Consolas");
     if (g_hList) {   // controls exist (DPI change): switch them to the new fonts
-        for (HWND h : { g_hLbl1, g_hFilter, g_hHilite, g_hLbl2, g_hLevel, g_hLbl3, g_hComp, g_hClear, g_hTailChk, g_hTab, g_hStatus })
+        for (HWND h : { g_hLbl1, g_hFilter, g_hHilite, g_hLbl2, g_hLevel, g_hLbl3, g_hComp, g_hClear, g_hTailChk, g_hTab, g_hStatus,
+                        g_hLblRemote, g_hRemote, g_hRemoteTest, g_hRemoteOpen, g_hRemoteResult })
             SendMessageW(h, WM_SETFONT, (WPARAM)g_fUI, TRUE);
         SendMessageW(g_hList, WM_SETFONT, (WPARAM)g_fList, TRUE);
         SendMessageW(g_hDetail, WM_SETFONT, (WPARAM)g_fMono, TRUE);
@@ -1889,6 +2052,14 @@ static void OnCreate(HWND hwnd) {
     g_hComp = MakeChild(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, IDC_COMP);
     g_hClear = MakeChild(L"BUTTON", L"Clear filters", BS_PUSHBUTTON | WS_TABSTOP, IDC_CLEAR);
     g_hTailChk = MakeChild(L"BUTTON", L"Tail", BS_AUTOCHECKBOX | WS_TABSTOP, IDC_TAILCHK);
+    // second toolbar row: Remote SCCM Logs
+    g_hLblRemote = MakeChild(L"STATIC", L"Remote SCCM Logs:", 0, IDC_LBL_REMOTE);
+    g_hRemote = MakeChild(L"EDIT", g_set.remoteComputer.c_str(), WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, IDC_REMOTE);
+    SendMessageW(g_hRemote, EM_SETCUEBANNER, TRUE, (LPARAM)L"computer name or IP address");
+    SendMessageW(g_hRemote, EM_LIMITTEXT, 255, 0);
+    g_hRemoteTest = MakeChild(L"BUTTON", L"Test connection", BS_PUSHBUTTON | WS_TABSTOP, IDC_REMOTE_TEST);
+    g_hRemoteOpen = MakeChild(L"BUTTON", L"Open", BS_PUSHBUTTON | WS_TABSTOP | WS_DISABLED, IDC_REMOTE_OPEN);
+    g_hRemoteResult = MakeChild(L"STATIC", L"", SS_ENDELLIPSIS | SS_NOPREFIX, IDC_REMOTE_RESULT);
 
     g_hList = MakeChild(WC_LISTVIEWW, L"", WS_TABSTOP | LVS_REPORT | LVS_OWNERDATA | LVS_SHOWSELALWAYS, IDC_LIST, 0);
     SendMessageW(g_hList, WM_SETFONT, (WPARAM)g_fList, TRUE);
@@ -2129,6 +2300,19 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         case IDC_CLEAR: case IDM_CLEARF: ClearFilters(); return 0;
+        case IDC_REMOTE:
+            if (code == EN_CHANGE && g_remoteState != REMOTE_IDLE) {   // a new name must be tested again
+                InterlockedIncrement(&g_remoteRequest);                // any test still running is now out of date
+                SetRemoteState(REMOTE_IDLE, L"");
+            }
+            return 0;
+        case IDC_REMOTE_TEST: StartRemoteTest(); return 0;
+        case IDC_REMOTE_OPEN:
+            if (g_remoteState == REMOTE_OK) DoOpenDialog(OPEN_NEW_TABS, g_remotePath.c_str());
+            return 0;
+        case IDOK:                                                     // Enter in the computer box runs the test
+            if (GetFocus() == g_hRemote) StartRemoteTest();
+            return 0;
         case IDC_TAILCHK: SetTail(Button_GetCheck(g_hTailChk) == BST_CHECKED); SaveSettings(); return 0;
         case IDM_OPEN: DoOpenDialog(OPEN_NEW_TABS); return 0;
         case IDM_OPENMERGED: DoOpenDialog(OPEN_MERGED_TAB); return 0;
@@ -2208,7 +2392,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 L"CMLogView - keyboard & tips", MB_ICONINFORMATION);
             return 0;
         case IDM_ABOUT:
-            MessageBoxW(hwnd, L"CMLogView 1.4\nA formatted viewer for ConfigMgr / SCCM client logs.\n\nAuthor:\tGlenn Madine\nCreated:\tDecember 11, 2026\n\nWin32 C++ (CMLogView.cpp + CMLogView.rc).\n\nSettings: %USERPROFILE%\\CMLogView\\CMLogView.json", L"About", MB_ICONINFORMATION);
+            MessageBoxW(hwnd, L"CMLogView 1.5\nA formatted viewer for ConfigMgr / SCCM client logs.\n\nAuthor:\tGlenn Madine\nCreated:\tDecember 11, 2026\n\nWin32 C++ (CMLogView.cpp + CMLogView.rc).\n\nSettings: %USERPROFILE%\\CMLogView\\CMLogView.json", L"About", MB_ICONINFORMATION);
             return 0;
         }
         break;
@@ -2218,6 +2402,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (g_dark) { RECT rc; GetClientRect(hwnd, &rc); FillRect((HDC)wp, &rc, g_brUi); return 1; }
         break;
     case WM_CTLCOLORSTATIC: case WM_CTLCOLORBTN:        // labels and check boxes
+        if ((HWND)lp == g_hRemoteResult) {             // connection result: green / red / normal
+            COLORREF c = g_remoteState == REMOTE_OK ? (g_dark ? RGB(110, 210, 120) : RGB(0, 128, 0))
+                       : g_remoteState == REMOTE_FAILED ? (g_dark ? RGB(255, 130, 130) : RGB(190, 0, 0))
+                       : (g_dark ? T->uiFg : GetSysColor(COLOR_WINDOWTEXT));
+            SetTextColor((HDC)wp, c);
+            SetBkColor((HDC)wp, g_dark ? T->uiBk : GetSysColor(COLOR_BTNFACE));
+            return (LRESULT)(g_dark ? g_brUi : GetSysColorBrush(COLOR_BTNFACE));
+        }
         if (g_dark) { SetTextColor((HDC)wp, T->uiFg); SetBkColor((HDC)wp, T->uiBk); return (LRESULT)g_brUi; }
         break;
     case WM_CTLCOLOREDIT: case WM_CTLCOLORLISTBOX:      // filter box and the open drop-down lists
@@ -2237,6 +2429,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         break;
     }
+    case WM_APP_REMOTE_DONE: OnRemoteTestDone((RemoteResult*)lp); return 0;
     case WM_CLOSE: SaveSettings(); DestroyWindow(hwnd); return 0;          // window size, pane, columns, toggles
     case WM_ENDSESSION: if (wp) SaveSettings(); return 0;                  // Windows logoff / shutdown
     case WM_DESTROY: PostQuitMessage(0); return 0;

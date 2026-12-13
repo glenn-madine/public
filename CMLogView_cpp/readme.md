@@ -4,12 +4,12 @@ A Windows log viewer for Microsoft Configuration Manager (ConfigMgr / SCCM / MEC
 
 | | |
 |---|---|
-| **Version** | 1.4 |
+| **Version** | 1.5 |
 | **Author** | Glenn Madine |
 | **Created** | December 11, 2026 |
 | **Language** | C++17, Win32 API (no MFC, no ATL) |
 | **Platform** | Windows 10 / Windows 11, x64 |
-| **Source** | `CMLogView.cpp` (about 2,300 lines) and `CMLogView.rc` |
+| **Source** | `CMLogView.cpp` (about 2,500 lines) and `CMLogView.rc` |
 
 ## Contents
 
@@ -70,6 +70,7 @@ The program is a single C++ source file with a resource file for the icon and ve
 - Tail: on by default. Reads only the newly written part of the log, keeps your scroll position, selection and detail pane, and follows new lines only while the list is scrolled to the end, including while the window is minimized.
 - Log rollover: when ConfigMgr renames a full log and starts a new one, the lines you already had stay in the tab under the renamed file, and the new file is added.
 - Copying: selected rows as tab-separated text, or messages only.
+- Remote logs: type a computer name in **Remote SCCM Logs**, test the connection, and open logs straight from `\\<computer>\C$\Windows\CCM\Logs`.
 
 **Appearance**
 
@@ -118,14 +119,14 @@ The batch file compiles the resources with `rc` and the program with `cl`:
 
 ```
 rc /nologo CMLogView.rc
-cl /nologo /std:c++17 /O2 /MT /EHsc /W3 /DUNICODE /D_UNICODE CMLogView.cpp CMLogView.res /link /SUBSYSTEM:WINDOWS comctl32.lib comdlg32.lib shell32.lib uxtheme.lib user32.lib gdi32.lib
+cl /nologo /std:c++17 /O2 /MT /EHsc /W3 /DUNICODE /D_UNICODE CMLogView.cpp CMLogView.res /link /SUBSYSTEM:WINDOWS comctl32.lib comdlg32.lib shell32.lib uxtheme.lib ws2_32.lib user32.lib gdi32.lib
 ```
 
 Release builds link the C runtime statically (`/MT`), so `CMLogView.exe` runs on its own on any Windows 10 or 11 machine. Copy the single file wherever you want it.
 
 **Libraries used**
 
-All are part of Windows: `comctl32` (list view, tabs, status bar), `comdlg32` (Open dialog), `shell32` (drag and drop, Explorer), `uxtheme` (themes), `user32`, `gdi32`. The rich-edit control comes from `Msftedit.dll`. `dwmapi.dll` (dark title bar) and the undocumented menu-theme functions in `uxtheme.dll` are loaded at run time, so the program still starts where they are missing.
+All are part of Windows: `comctl32` (list view, tabs, status bar), `comdlg32` (Open dialog), `shell32` (drag and drop, Explorer), `uxtheme` (themes), `ws2_32` (connection test), `user32`, `gdi32`. The rich-edit control comes from `Msftedit.dll`. `dwmapi.dll` (dark title bar) and the undocumented menu-theme functions in `uxtheme.dll` are loaded at run time, so the program still starts where they are missing.
 
 ## 5. Running CMLogView
 
@@ -145,7 +146,8 @@ You can also open logs with **File > Open** (Ctrl+O) or by dragging them onto th
 
 From top to bottom:
 
-- **Toolbar**: the Filter box and *Highlight only* check box, the Level and Component drop-downs, the *Clear filters* button and the *Tail* check box.
+- **Toolbar, first row**: the Filter box and *Highlight only* check box, the Level and Component drop-downs, the *Clear filters* button and the *Tail* check box.
+- **Toolbar, second row**: the *Remote SCCM Logs* box, the *Test connection* and *Open* buttons, and the result of the last test.
 - **Tab strip**: one tab per open log or merged group. Hover over a tab to see its full path or paths.
 - **Log list**: one row per log line.
 - **Divider**: drag it to change the height of the detail pane.
@@ -222,7 +224,28 @@ When a ConfigMgr log reaches its maximum size, ConfigMgr renames it (for example
 
 Times are shown as `YYYY-MM-DD HH:MM:SS.mmm` in the time zone the log was written in. **View > Show times in UTC** (Ctrl+U) converts them using each line's timezone offset. Sorting, merging and the Δ prev column always use UTC internally, so logs from different zones line up correctly.
 
-### 6.10 Appearance
+### 6.10 Remote computers
+
+The second toolbar row opens logs from another computer's ConfigMgr client over its `C$` admin share.
+
+1. Type the computer name, fully qualified name or IP address in **Remote SCCM Logs**, for example `PC01` or `pc01.ynext.corp`. Leading `\\` and trailing `\` are removed automatically.
+2. Click **Test connection**, or press Enter in the box.
+3. When the test passes, the result shows **Connected** in green with the folder path, and **Open** becomes available.
+4. Click **Open**. The Open dialog starts in `\\<computer>\C$\Windows\CCM\Logs`. Each log you pick opens in its own tab, labelled with the computer name, for example `AppEnforce.log - PC01`.
+
+The test runs in the background, so the window keeps working while it waits. It checks three things, in order, and reports the first problem in red:
+
+| Check | Failure message |
+|---|---|
+| The name resolves | Computer name not found |
+| Port 445 (file sharing) answers within 3 seconds | No answer on port 445: the computer is offline, or a firewall blocks it |
+| The folder can be read | Access denied (administrator rights are needed for `C$`), the `C$` share is not available, or `C:\Windows\CCM\Logs` was not found (the ConfigMgr client may not be installed) |
+
+Changing the computer name clears the result and turns **Open** off again until the new name is tested. The last name is remembered in the settings file. The test uses your own Windows account, so it needs administrator rights on the remote computer.
+
+Remote logs behave like local ones: Tail, rollover detection, filters and merging all work over the network.
+
+### 6.11 Appearance
 
 - **Dark theme** (Ctrl+D) covers the whole window. The menu bar itself stays light, because Windows has no setting for it.
 - **Keyword tint** can be switched off under **View**.
@@ -273,6 +296,7 @@ Settings are stored in `%USERPROFILE%\CMLogView\CMLogView.json`. On first start 
 | `tail` | `true` | Tail when the program starts |
 | `utcTimes` | `false` | Show times in UTC |
 | `tintKeywordRows` | `true` | Tint lines that mention errors |
+| `remoteComputer` | `""` | Last name typed in *Remote SCCM Logs* |
 | `windowX`, `windowY` | `-1` | Last window position. `-1` lets Windows choose |
 | `windowWidth`, `windowHeight` | `1400`, `850` | Last normal (not maximized) window size, in pixels |
 | `maximized` | `false` | Whether the window was maximized |
@@ -328,6 +352,9 @@ The type is guessed from the text: `error` makes a line an error, `warn` a warni
 | Old lines disappeared after F5 | F5 re-reads files from disk. A rolled-over file that was deleted can no longer be read. |
 | Menus are light in dark theme | Dark menus need Windows 10 version 1903 or later; the menu bar always stays light. |
 | Settings not kept | Check that `%USERPROFILE%\CMLogView` is writable. |
+| Remote test says "Access denied" | Your account is not an administrator on that computer. Sign in with an account that is, or use `runas /netonly` to start CMLogView with one. |
+| Remote test says "No answer on port 445" | The computer is off, asleep, off the network, or Windows Firewall blocks File and Printer Sharing. |
+| Remote Tail is slow to update | Each refresh reads over the network; on a slow link, reading a very large log the first time takes longer. |
 
 ## 12. Architecture
 
@@ -415,7 +442,17 @@ The tab control holds only labels. `SwitchToTab` saves the current tab's state (
 - `WndProc` answers `WM_CTLCOLOR…` messages with theme colours, draws the status bar text in `WM_DRAWITEM`, and the tab strip is painted by `TabSubclassProc` in dark mode.
 - The process is per-monitor DPI aware (v2). `WM_DPICHANGED` recreates the fonts, rescales the columns and detail pane, and resizes the window to Windows' suggested rectangle.
 
-### 12.11 Settings
+### 12.11 Remote computers
+
+`StartRemoteTest` cleans the typed name (`CleanComputerName`), gives the test a new request number and starts `RemoteTestThread` on a worker thread. The thread:
+
+1. resolves the name and tries a TCP connection to port 445 with a 3-second timeout (`ProbeSmbPort`), so an offline computer fails quickly instead of waiting for the SMB timeout;
+2. reads the attributes of `\\<computer>\C$\Windows\CCM\Logs` and lists `*.log` in it;
+3. turns the Windows error code into a plain-language message.
+
+The result is posted back to the window as `WM_APP_REMOTE_DONE`. `OnRemoteTestDone` ignores results whose request number is no longer current (the name was changed meanwhile), stores the folder and enables **Open**. **Open** calls `DoOpenDialog` with that folder as its starting folder. The result label is coloured in `WM_CTLCOLORSTATIC`.
+
+### 12.12 Settings
 
 `LoadSettings` runs before the window is created; it creates the folder and default file if needed and reads values with a small flat JSON reader (`JsonGet`, `JsonBool`, `JsonInt`). `SaveSettings` captures the current state and `WriteSettingsFile` writes it through a temporary file.
 
@@ -489,6 +526,9 @@ The tab control holds only labels. `SwitchToTab` saves the current tab's state (
 | `BuildMenu`, `BuildAccel` | Menus and shortcuts |
 | `ApplyTheme`, `SetDarkMenus`, `WindowsBuildAtLeast`, `TabSubclassProc` | Themes |
 | `WindowDpi`, `CreateAndApplyFonts` | DPI and fonts |
+| `CleanComputerName`, `RemoteLogsPath` | Remote computer name and log folder path |
+| `StartRemoteTest`, `RemoteTestThread`, `ProbeSmbPort` | Background connection test |
+| `OnRemoteTestDone`, `SetRemoteState` | Test result, Open button, result label |
 | `LoadSettings`, `SaveSettings`, `WriteSettingsFile`, `SettingsDir`, `SettingsPath` | Settings |
 | `JsonGet`, `JsonBool`, `JsonInt` | JSON reading |
 
@@ -517,6 +557,8 @@ The tab control holds only labels. `SwitchToTab` saves the current tab's state (
 - Filters, open tabs and the last opened files are not saved between sessions.
 - The detail pane's error-code meanings come from Windows' own message tables, so a small decimal exit code from a script may be shown with its Windows error meaning even when the script meant something else.
 - Very large Shift+click selections (tens of thousands of rows) are re-applied row by row on each Tail refresh.
+- Remote logs are reached only through the `C$` admin share, with your own Windows account; other credentials need `runas /netonly`.
+- IPv6 addresses cannot be used in **Remote SCCM Logs**; use the computer name.
 
 ## 16. Version history
 
@@ -529,3 +571,4 @@ The tab control holds only labels. `SwitchToTab` saves the current tab's state (
 | 1.3.1 | Dec 13, 2026 | Tail keeps following while minimized; one selected row no longer becomes "select all" |
 | 1.3.2 | Dec 13, 2026 | Adding a log keeps the tab's sort; tab switching keeps selection and detail position; fewer sorts per filter |
 | 1.4 | Dec 13, 2026 | Incremental Tail; log rollover; one-pass detail pane with no tag limit; debounced detail drawing; full dark theme; per-monitor DPI; column order saved; no text length limits |
+| 1.5 | Dec 13, 2026 | Remote SCCM Logs: computer name box, background connection test, Open button for `\\<computer>\C$\Windows\CCM\Logs`; computer name shown on remote tabs |
