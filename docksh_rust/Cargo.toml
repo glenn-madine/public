@@ -1,6 +1,6 @@
 [package]
 name = "docksh"
-version = "1.0.8"
+version = "1.0.9"
 edition = "2021"
 description = "Docker Shell"
 authors = ["Glenn Madine"]
@@ -21,6 +21,14 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 [[bin]]
 name = "docksh"
 path = "src/main.rs"
+
+# Workspace: building here also builds dedit (the editor EDIT starts) from
+# the dedit\ subfolder, so one `cargo build --release` produces both
+# executables in target\release\. Profiles and Cargo.lock live here for both.
+[workspace]
+members = [".", "dedit"]
+default-members = [".", "dedit"]
+resolver = "2"
 
 [profile.release]
 opt-level = 3

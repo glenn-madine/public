@@ -1,0 +1,16 @@
+[package]
+name = "dedit"
+version = "0.1.0"
+edition = "2021"
+description = "Docker-aware text editor — companion to Docker Shell"
+# Member of the Docker Shell workspace (release profile and Cargo.lock are there).
+workspace = ".."
+
+
+[dependencies]
+crossterm = "0.28"
+serde_yaml = "0.9"
+regex = "1"
+
+[target.'cfg(windows)'.dependencies]
+clipboard-win = "5"

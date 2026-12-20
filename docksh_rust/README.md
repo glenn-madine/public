@@ -1,6 +1,6 @@
 # Docker Shell
 
-**Version:** 1.0.8  
+**Version:** 1.0.9  
 **Build Date:** stamped automatically at compile time  
 **Author:** Glenn Madine  
 **Language:** Rust (1.83 or later)  
@@ -23,9 +23,10 @@ Any command not recognised as a built-in is forwarded directly to the `docker` b
 docksh_rust/
 ├── Cargo.toml        package settings, dependencies, release profile
 ├── README.md
-└── src/
-    ├── main.rs       the shell
-    └── build.rs      build script: stamps the build date
+├── src/
+│   ├── main.rs       the shell
+│   └── build.rs      build script: stamps the build date
+└── dedit/            the editor started by EDIT (its own Cargo.toml, README.md, src/)
 ```
 
 `Cargo.toml` points to the build script with `build = "src/build.rs"`.
@@ -38,7 +39,7 @@ docksh_rust/
 cargo build --release
 ```
 
-The executable is written to `target\release\docksh.exe` on Windows, or `target/release/docksh` on Linux and macOS. The release profile in `Cargo.toml` enables link-time optimisation and strips debug symbols for a smaller binary.
+This also builds **dedit**, the editor that `EDIT` starts: `Cargo.toml` makes this folder the root of a workspace whose other member is the `dedit` subfolder, and lists both in `default-members`. Both executables are written to `target\release\` (`docksh.exe` and `dedit.exe` on Windows, `docksh` and `dedit` on Linux and macOS); copy them into the same folder. Use `cargo build --release -p docksh` or `-p dedit` to build just one. The release profile and `Cargo.lock` here apply to both. The release profile in `Cargo.toml` enables link-time optimisation and strips debug symbols for a smaller binary.
 
 The version number is set in one place, `version` in `Cargo.toml`, and the code reads it at compile time. The build date is stamped in automatically by `src/build.rs` (your local date, `YYYY-MM-DD`) and is shown in the banner and by `VER`. Cargo re-runs the build script whenever a file in the project changes, so each rebuild after an edit carries the current date.
 
@@ -91,6 +92,7 @@ The version number is set in one place, `version` in `Cargo.toml`, and the code 
 | `DEL [/Y] <file or pattern>`     | Delete a file, or every file matching a wildcard pattern: `*` matches any run of characters, `?` exactly one (`DEL *.log`, `DEL build-??.txt`). Wildcards work in the file name, not in folder names. When several files match, they are listed and you're asked to confirm, unless `/Y` (or `/Q`) is given. Folders are never deleted — use `RMDIR`. Name matching ignores case on Windows and macOS |
 | `DIR` / `LS [path]`              | List directory contents: directories first, then files, alphabetically, with size and local modified time. Symbolic links are followed |
 | `DO <command>`                   | Run a command line through the system shell (`cmd` on Windows, `sh` elsewhere), so built-ins like `dir` and `type`, pipes and redirection all work. A command that only changes folder (`DO cd ..`, `DO pushd x`) isn't run; you're reminded to use `CD`, since the change wouldn't outlast the separate shell. Lines that do more, like `DO cd sub && make`, run normally |
+| `EDIT [file] [options]`         | Open a file in **dedit**, the Docker-aware editor, in the same console window, and return to the prompt when it closes. `dedit.exe` (`dedit` on macOS/Linux) must be in the same folder as `docksh.exe`; Docker Shell looks for it there, not on `PATH`. With no file, dedit starts empty. Anything after `EDIT` is passed to dedit, so its own forms work, e.g. `EDIT web:/etc/nginx/nginx.conf --reload "nginx -s reload"` to edit a file inside a running container. An unquoted name with spaces is taken as one file if it exists |
 | `MKDIR` / `MD <dir>`             | Create a directory, including missing parents (e.g. `a/b/c`) |
 | `NEW <project>`                  | Scaffold a new Docker project (see below), open it in the file manager, and `CD` into it |
 | `REN <old> <new>`                | Rename a file or directory. Refuses to replace an existing item, including a symlink or hard link to the item being renamed, but allows a letter-case-only change of the same name (`readme.txt` → `README.txt`) |
@@ -181,7 +183,7 @@ If any file can't be written, the new folder is removed again so no half-made pr
 
 - **`main()`** / **`run()`**: entry point and REPL, described above.
 - **`print_banner()`**: prints the startup box. The version line is padded to the box width, so it stays aligned whatever the version's length.
-- **`ConsoleGuard`**: on Windows, saves the console's output code page and mode, switches to UTF-8 (code page 65001) and turns on ANSI processing via raw FFI (`GetConsoleOutputCP`, `SetConsoleOutputCP`, `GetStdHandle`, `GetConsoleMode`, `SetConsoleMode`), and restores the originals when dropped, so the `cmd` or PowerShell window you started from is left as it was. On macOS and Linux it does nothing.
+- **`ConsoleGuard`**: on Windows, saves the console's output code page and mode, switches to UTF-8 (code page 65001) and turns on ANSI processing via raw FFI (`GetConsoleOutputCP`, `SetConsoleOutputCP`, `GetStdHandle`, `GetConsoleMode`, `SetConsoleMode`), and restores the originals when dropped, so the `cmd` or PowerShell window you started from is left as it was. On macOS and Linux it does nothing. `ConsoleGuard::reapply()` turns UTF-8 and ANSI back on after `EDIT`, without touching the saved originals.
 - **`get_current_dir()`**: returns the working directory as a `String` for the prompt.
 - **`drive_spec(s)`** / **`drive_of(path)`**: recognise a bare drive letter (`D:`) and find the drive of a path.
 - **`switch_drive(letter, drive_dirs)`**: the Windows `D:` command. Remembers the folder in use on each drive so switching back returns there.
@@ -192,6 +194,9 @@ If any file can't be written, the new folder is removed again so no half-made pr
 
 - **`run_docker(args_str)`**: splits the line with `split_args()` and runs `docker <args>`.
 - **`run_shell_command(cmd_line)`**: runs a `DO` line via `cmd /S /C "<line>"` on Windows (passed raw, so cmd sees it exactly as typed) or `sh -c "<line>"` elsewhere.
+- **`handle_edit(rest)`**: `EDIT`. Finds the editor with `editor_path()`, builds its arguments with `edit_args()`, runs it in the same console and waits, then calls `ConsoleGuard::reapply()` so a full-screen editor can't leave the console without UTF-8 or ANSI colours.
+- **`editor_path()`**: `EDITOR_EXE` (`dedit.exe` / `dedit`) in the folder of the running executable (`std::env::current_exe()`).
+- **`edit_args(rest)`**: splits the `EDIT` line with `split_args()` and expands `~`; an unquoted name with spaces that exists as a file, or one with an apostrophe, is kept as one argument.
 - **`changes_directory(cmd_line)`**: true if a `DO` line only changes folder (`cd`, `chdir`, `pushd`, `popd`, cmd's `cd..` form), so `DO` can point you to `CD` instead.
 - **`report_status(what, status)`**: prints a non-zero exit status, except when the user pressed Ctrl+C.
 
@@ -252,7 +257,7 @@ cargo test
 
 The tests cover:
 
-- **Parsing:** the argument tokenizer (quotes, Windows paths, paths ending in a backslash, unterminated quotes), paths with flags, wildcard matching, drive letters, `DO cd` detection and version parsing.
+- **Parsing:** the argument tokenizer (quotes, Windows paths, paths ending in a backslash, unterminated quotes), paths with flags, `EDIT` arguments, wildcard matching, drive letters, `DO cd` detection and version parsing.
 - **File operations**, each run in its own temporary folder that is removed afterwards:
   - `COPY`: plain copy, copy into a folder, a destination ending in a separator, overwrite with `/Y`, and never emptying the source (same file or hard link).
   - `REN`: plain rename, refusing to replace an existing file or a symlink to itself.

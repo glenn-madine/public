@@ -57,6 +57,9 @@ const HELP_TEXT: &str = r#"
 ║  DO <command>             Run a command in the system    ║
 ║                           shell (cmd on Windows, sh      ║
 ║                           elsewhere); pipes work         ║
+║  EDIT [file]              Open a file in dedit, the      ║
+║                           Docker-aware editor (runs from ║
+║                           Docker Shell's own folder)     ║
 ║  MKDIR/MD <dir>           Create a new directory         ║
 ║  NEW <project name>       Create new Docker project      ║
 ║                           folder with Dockerfile, .env,  ║
@@ -259,6 +262,8 @@ fn run() -> i32 {
                     run_shell_command(rest);
                 }
             }
+
+            "EDIT" => handle_edit(rest),
 
             // Anything else → forward to Docker
             _ => run_docker(input),
@@ -585,6 +590,87 @@ fn changes_directory(cmd_line: &str) -> bool {
         || first.starts_with("cd.")
         || first.starts_with("cd\\")
         || first.starts_with("cd/")
+}
+
+/// File name of the editor started by EDIT. It is looked for in the folder
+/// Docker Shell itself runs from, so the two programs are installed together.
+#[cfg(windows)]
+const EDITOR_EXE: &str = "dedit.exe";
+#[cfg(not(windows))]
+const EDITOR_EXE: &str = "dedit";
+
+/// Full path of the editor: next to the running docksh executable.
+fn editor_path() -> Result<PathBuf, String> {
+    let exe = env::current_exe()
+        .map_err(|e| format!("could not find Docker Shell's own folder: {e}"))?;
+    let dir = exe
+        .parent()
+        .ok_or_else(|| "could not find Docker Shell's own folder".to_string())?;
+    Ok(dir.join(EDITOR_EXE))
+}
+
+/// Arguments to pass to the editor for `EDIT <rest>`. Quoted arguments work as
+/// usual, so dedit's own options can be given (`EDIT web:/etc/nginx/nginx.conf
+/// --reload "nginx -s reload"`). For convenience an unquoted name with spaces
+/// (`EDIT my notes.txt`) is taken as one file if that file exists, and an
+/// unquoted name with an apostrophe (`EDIT Glenn's.txt`) is always one file.
+/// A leading `~` is expanded in each argument.
+fn edit_args(rest: &str) -> Result<Vec<String>, String> {
+    if rest.is_empty() {
+        return Ok(Vec::new());
+    }
+    match split_args(rest) {
+        Ok(args) => {
+            if args.len() > 1
+                && !rest.contains(['"', '\''])
+                && Path::new(&expand_tilde(rest)).is_file()
+            {
+                return Ok(vec![expand_tilde(rest)]);
+            }
+            Ok(args.iter().map(|a| expand_tilde(a)).collect())
+        }
+        Err(_) if !rest.contains('"') => Ok(vec![expand_tilde(rest)]),
+        Err(e) => Err(e),
+    }
+}
+
+/// EDIT built-in: run dedit from Docker Shell's folder in this console and
+/// wait for it to close. With no file, dedit starts with an empty buffer.
+fn handle_edit(rest: &str) {
+    let editor = match editor_path() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{} {e}", "Error:".bright_red());
+            return;
+        }
+    };
+    if !editor.is_file() {
+        let dir = editor
+            .parent()
+            .map(|d| d.display().to_string())
+            .unwrap_or_default();
+        eprintln!(
+            "{} {EDITOR_EXE} not found. Put it in the same folder as Docker Shell ({dir}).",
+            "Error:".bright_red()
+        );
+        return;
+    }
+    let args = match edit_args(rest) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("{} {e}", "Error:".bright_red());
+            return;
+        }
+    };
+
+    let result = Command::new(&editor).args(&args).status();
+    // A full-screen editor may leave the console in its own mode; put Docker
+    // Shell's settings (UTF-8, ANSI colours) back before the next prompt.
+    ConsoleGuard::reapply();
+    match result {
+        Ok(status) => report_status("Editor", status),
+        Err(e) => eprintln!("Failed to start {}: {e}", editor.display()),
+    }
 }
 
 /// Pass the input string as arguments to the `docker` binary.
@@ -1426,6 +1512,27 @@ impl ConsoleGuard {
     fn setup() -> Self {
         ConsoleGuard {}
     }
+
+    /// Turn UTF-8 output and ANSI processing back on after a full-screen
+    /// program (EDIT) that may have changed them. The originals saved by
+    /// setup() are untouched, so exit still restores the starting console.
+    #[cfg(windows)]
+    fn reapply() {
+        unsafe {
+            if win::GetConsoleOutputCP() != 0 {
+                win::SetConsoleOutputCP(win::CP_UTF8);
+            }
+            if let Some(handle) = win::stdout_handle() {
+                let mut mode: u32 = 0;
+                if win::GetConsoleMode(handle, &mut mode) != 0 {
+                    win::SetConsoleMode(handle, mode | win::ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+                }
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn reapply() {}
 }
 
 #[cfg(windows)]
@@ -1822,5 +1929,19 @@ mod tests {
         assert_eq!(parse_version("garbage"), None);
         assert!(parse_version("29.4.9").unwrap() < MIN_DOCKER_VERSION);
         assert!(parse_version("29.10.0").unwrap() > MIN_DOCKER_VERSION);
+    }
+
+    #[test]
+    fn edit_arguments() {
+        assert_eq!(edit_args("").unwrap(), Vec::<String>::new());
+        assert_eq!(edit_args("Dockerfile").unwrap(), s(&["Dockerfile"]));
+        assert_eq!(
+            edit_args(r#"web:/etc/nginx/nginx.conf --reload "nginx -s reload""#).unwrap(),
+            s(&["web:/etc/nginx/nginx.conf", "--reload", "nginx -s reload"])
+        );
+        assert_eq!(edit_args(r#""my file.txt""#).unwrap(), s(&["my file.txt"]));
+        assert_eq!(edit_args("Glenn's.txt").unwrap(), s(&["Glenn's.txt"]));
+        assert!(edit_args(r#""unterminated"#).is_err());
+        assert_eq!(EDITOR_EXE.trim_end_matches(".exe"), "dedit");
     }
 }
