@@ -1,12 +1,29 @@
 [package]
 name = "docksh"
-version = "0.1.0"
+version = "1.0.8"
 edition = "2021"
 description = "Docker Shell"
+authors = ["Glenn Madine"]
+# io::ErrorKind::DirectoryNotEmpty (used by RMDIR) needs Rust 1.83 or later
+rust-version = "1.83"
+build = "src/build.rs"
+
 [dependencies]
 filetime = "0.2"
-unicode-icons = "0.1.0" 
 colored = "2.1"
+ctrlc = "3.4"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+same-file = "1"
+
+[build-dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+
 [[bin]]
 name = "docksh"
 path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
