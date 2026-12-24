@@ -1,0 +1,28 @@
+#include <winver.h>
+#include "version.h"
+1 ICON "FolderSize.ico"
+1 24 "FolderSize.manifest"
+
+1 VERSIONINFO
+FILEVERSION APP_VERSION_RC
+PRODUCTVERSION APP_VERSION_RC
+FILEOS 0x40004
+FILETYPE 0x1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", APP_AUTHOR
+      VALUE "FileDescription", "FolderSize"
+      VALUE "FileVersion", APP_VERSION
+      VALUE "ProductName", "FolderSize"
+      VALUE "ProductVersion", APP_VERSION
+      VALUE "OriginalFilename", "FolderSize.exe"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0409, 1200
+  END
+END
