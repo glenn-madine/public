@@ -1,4 +1,4 @@
-# Install Recipe Book 1.1.1
+# Install Recipe Book 1.3.1
 
 How to install each title by hand, for each site and department. It never runs an installer.
 
@@ -31,6 +31,19 @@ By default `%USERPROFILE%\InstallRecipeBook\Recipes.json`. Use the **Recipe file
           "prerequisites": "", "knownProblems": "", "verify": "", "notes": "" }
       ] }
 
+## Formatting and links
+**Settings to enter**, **Before you start**, **Known problems**, **How to verify** and **Notes** take formatted text from Word, web pages, Outlook and other programs. Press Edit first, then paste.
+
+- Keeps bold, italic, underline, sizes, lists and tables. Colors are matched to a few that stay readable in both themes. Highlighting is dropped.
+- Pictures and embedded files are left out.
+- **Links open with a click**, or Ctrl+click while editing. Right-click for Open link and Copy link.
+- In "Settings to enter", a link opens after a short pause, because a double-click copies the value instead.
+- A link behind other words is written out: "setup page" becomes `setup page <https://...>`, so you always see where it goes.
+- Web and mail links open in their usual program. Links to files and shares only open File Explorer. Other kinds are plain text. If a path has spaces, only the first part is underlined, but the whole path opens.
+- Ctrl+B, Ctrl+I and Ctrl+U format. Ctrl+Shift+V pastes plain text.
+
+In the file, `notes` is the plain text and `notesRtf` the formatting. The other boxes work the same way: `settings` and `settingsRtf`, and so on. If you edit the text by hand, its formatting is ignored.
+
 ## License keys
 The **License keys** box is encrypted in the file. The first time you add a key, you choose a passphrase of at least 12 characters.
 
@@ -44,4 +57,4 @@ The **License keys** box is encrypted in the file. The first time you add a key,
 Format: PBKDF2-SHA256 (600,000 rounds, 16-byte random salt) and AES-256-GCM (12-byte random nonce per value), through Windows CNG.
 
 ## Settings
-`%USERPROFILE%\InstallRecipeBook\InstallRecipeBook.json`: theme, window size and recipe file location.
+`%USERPROFILE%\InstallRecipeBook\InstallRecipeBook.json`: theme, window size and position, and recipe file location.

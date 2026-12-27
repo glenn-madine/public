@@ -7,6 +7,9 @@
 // Every save re-reads the file under a lock and changes only one recipe, so two
 // copies of the program can use the same file. It never runs an installer.
 //
+// Notes and the four boxes above it can hold formatted text and links. The file keeps them as plain text, which is
+// what search and Compare use, with the formatting beside it as RTF.
+//
 // License keys are encrypted with AES-256-GCM. The key comes from a passphrase
 // (PBKDF2-SHA256, 600,000 rounds), so the file works on any PC and any account.
 //
@@ -32,6 +35,7 @@
 #include <windowsx.h>
 #include <commctrl.h>
 #include <commdlg.h>
+#include <richedit.h>
 #include <shellapi.h>
 #include <uxtheme.h>
 #include <dwmapi.h>
@@ -40,7 +44,10 @@
 #include <wincrypt.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <cwctype>
 #include <functional>
 #include <map>
@@ -68,7 +75,7 @@ using std::wstring;
 using std::vector;
 
 static const wchar_t kAppName[] = L"Install Recipe Book";
-static const wchar_t kVersion[] = L"1.1.1";
+static const wchar_t kVersion[] = L"1.3.1";
 static const wchar_t kAuthor[]  = L"Glenn Madine";
 
 // ---------------------------------------------------------------------------
@@ -402,6 +409,422 @@ static bool OpenCrypt(const Crypt& c, const wstring& passphrase, Bytes& key) {
 }
 
 // ---------------------------------------------------------------------------
+// Links
+// ---------------------------------------------------------------------------
+
+enum class LinkKind { None, Web, Path };
+static bool Starts(const wstring& s, const wchar_t* with) { return Lower(s.substr(0, wcslen(with))) == with; }
+// Only these can be opened. Anything else, such as javascript: or ms-settings:, is just text.
+static LinkKind KindOfLink(const wstring& u) {
+    if (u.size() > 2000 || std::any_of(u.begin(), u.end(), [](wchar_t c) { return c <= 32 || c == 127 || c == L'"' || c == L'<' || c == L'>'; })) return LinkKind::None;
+    for (const wchar_t* p : { L"http://", L"https://", L"mailto:", L"www." }) if (Starts(u, p) && u.size() > wcslen(p)) return LinkKind::Web;
+    if (Starts(u, L"file:") || (u.compare(0, 2, L"\\\\") == 0 && u.size() > 3 && iswalnum(u[2]))) return LinkKind::Path;
+    return LinkKind::None;
+}
+// Takes the link out of a word of text: "(https://a.com/x)." -> "https://a.com/x". Blank if there is none.
+static wstring CleanLink(const wstring& word) {
+    size_t a = word.find_first_not_of(L" \t\r\n<([{\"'"), b;
+    if (a == wstring::npos) return wstring();
+    b = a;
+    while (b < word.size() && word[b] > 32 && word[b] != L'<' && word[b] != L'>' && word[b] != L'"') ++b;
+    wstring u = word.substr(a, b - a);
+    while (!u.empty()) {
+        const wchar_t c = u.back(), open = c == L')' ? L'(' : c == L']' ? L'[' : c == L'}' ? L'{' : L'\0';
+        if (wcschr(L".,;:!?'", c) || (open && std::count(u.begin(), u.end(), open) < std::count(u.begin(), u.end(), c))) u.pop_back();
+        else break;
+    }
+    return KindOfLink(u) == LinkKind::None ? wstring() : u;
+}
+static wstring LinkAt(const wstring& text, size_t pos) {
+    auto edge = [&](size_t i) { return text[i] <= 32 || text[i] == L'<' || text[i] == L'>' || text[i] == L'"'; };
+    size_t a = std::min(pos, text.size()), b = a;
+    while (a > 0 && !edge(a - 1)) --a;
+    while (b < text.size() && !edge(b)) ++b;
+    return CleanLink(text.substr(a, b - a));
+}
+// file:///C:/x%20y -> C:\x y, file://server/share -> \\server\share
+static wstring PathOfLink(const wstring& u) {
+    if (!Starts(u, L"file:")) {             // a share: a space may be written as %20
+        wstring p = u;
+        for (size_t at = 0; (at = p.find(L"%20", at)) != wstring::npos; ++at) p.replace(at, 3, L" ");
+        return p;
+    }
+    std::string s = ToUtf8(u.substr(5)), d;
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '%' && i + 2 < s.size() && isxdigit(static_cast<unsigned char>(s[i + 1])) && isxdigit(static_cast<unsigned char>(s[i + 2]))) { d += static_cast<char>(strtol(s.substr(i + 1, 2).c_str(), nullptr, 16)); i += 2; }
+        else d += s[i] == '/' ? '\\' : s[i];
+    }
+    wstring p = FromUtf8(d);
+    const size_t n = std::min(p.find_first_not_of(L'\\'), p.size());
+    p.erase(0, n);
+    return p.size() > 1 && p[1] == L':' ? p : L"\\\\" + p;
+}
+// The visible text for a link. The address is always shown, so a link can't pretend to go somewhere else.
+static wstring ShownLink(const wstring& textIn, const wstring& urlIn) {
+    const wstring text = Trim(textIn);
+    wstring url;
+    for (wchar_t c : Trim(urlIn)) url += c == L' ' ? wstring(L"%20") : wstring(1, c);
+    if (KindOfLink(url) == LinkKind::None) return textIn;
+    auto bare = [](wstring s) {
+        s = Lower(s);
+        for (const wchar_t* p : { L"https://", L"http://", L"mailto:", L"www." }) if (s.compare(0, wcslen(p), p) == 0) s.erase(0, wcslen(p));
+        while (!s.empty() && s.back() == L'/') s.pop_back();
+        return s;
+    };
+    if (text.empty()) return url;
+    if (bare(text) == bare(url)) return KindOfLink(text) != LinkKind::None && !(Starts(text, L"http://") && Starts(url, L"https://")) ? text : url;
+    return text + L" <" + url + L">";
+}
+
+// ---------------------------------------------------------------------------
+// RTF and HTML, for the boxes with formatted text
+// ---------------------------------------------------------------------------
+
+static const size_t kMaxRtf = 400000;       // about what a very long formatted page needs
+
+static std::string RtfText(const wstring& s) {
+    std::string r;
+    for (wchar_t c : s) {
+        if (c == L'\\' || c == L'{' || c == L'}') { r += '\\'; r += static_cast<char>(c); }
+        else if (c == L'\n') r += "\\par\n";
+        else if (c == L'\t') r += "\\tab ";
+        else if (c < 32) continue;
+        else if (c < 127) r += static_cast<char>(c);
+        else r += "\\u" + std::to_string(static_cast<short>(c)) + "?";
+    }
+    return r;
+}
+// Position after the } that closes the group at i, or npos. Binary data isn't supported, on purpose.
+static size_t GroupEnd(const std::string& s, size_t i) {
+    int depth = 0;
+    for (; i < s.size(); ++i) {
+        if (s[i] == '\\') { if (s.compare(i, 4, "\\bin") == 0 && i + 4 < s.size() && isdigit(static_cast<unsigned char>(s[i + 4]))) return std::string::npos; ++i; }
+        else if (s[i] == '{') { if (++depth > 200) return std::string::npos; }
+        else if (s[i] == '}' && --depth == 0) return i + 1;
+    }
+    return std::string::npos;
+}
+// The first control word of the group at i: "{\*\fldinst ..." -> "fldinst". 'after' is where its content starts.
+static std::string GroupWord(const std::string& s, size_t i, size_t* after = nullptr, bool* starred = nullptr) {
+    auto blank = [&] { while (i < s.size() && (s[i] == '\r' || s[i] == '\n' || s[i] == ' ')) ++i; };
+    ++i;
+    blank();
+    const bool star = s.compare(i, 2, "\\*") == 0;
+    if (starred) *starred = star;
+    if (star) { i += 2; blank(); }
+    std::string w;
+    if (i < s.size() && s[i] == '\\') for (++i; i < s.size() && isalpha(static_cast<unsigned char>(s[i])); ++i) w += s[i];
+    if (after) *after = i;
+    return w;
+}
+static wstring RtfPlain(const std::string& s) {
+    wstring r;
+    vector<int> uc(1, 1);
+    int skip = 0;
+    for (size_t i = 0; i < s.size();) {
+        const char c = s[i];
+        if (c == '{') {
+            bool star = false;
+            GroupWord(s, i, nullptr, &star);
+            const size_t e = star ? GroupEnd(s, i) : std::string::npos;
+            if (star && e != std::string::npos) { i = e; continue; }
+            uc.push_back(uc.back());
+            ++i;
+        } else if (c == '}') { if (uc.size() > 1) uc.pop_back(); ++i; }
+        else if (c == '\r' || c == '\n') ++i;
+        else if (c != '\\') { if (skip) --skip; else r += static_cast<wchar_t>(static_cast<unsigned char>(c)); ++i; }
+        else if (i + 1 >= s.size()) break;
+        else if (s[i + 1] == '\'') {
+            if (skip) --skip;
+            else { const char b = static_cast<char>(strtol(s.substr(i + 2, 2).c_str(), nullptr, 16)); wchar_t w = 0; if (b && MultiByteToWideChar(1252, 0, &b, 1, &w, 1)) r += w; }
+            i += 4;
+        } else if (!isalpha(static_cast<unsigned char>(s[i + 1]))) { if (s[i + 1] == '~') r += L' '; else if (strchr("\\{}", s[i + 1])) r += static_cast<wchar_t>(s[i + 1]); i += 2; }
+        else {
+            std::string w;
+            for (++i; i < s.size() && isalpha(static_cast<unsigned char>(s[i])); ++i) w += s[i];
+            size_t from = i;
+            if (i < s.size() && s[i] == '-') ++i;
+            while (i < s.size() && isdigit(static_cast<unsigned char>(s[i]))) ++i;
+            const int n = atoi(s.substr(from, std::min<size_t>(i - from, 9)).c_str());
+            if (i < s.size() && s[i] == ' ') ++i;
+            if (w == "u") { r += static_cast<wchar_t>(n); skip = uc.back(); }
+            else if (w == "uc") uc.back() = std::max(0, std::min(n, 10));
+            else if (w == "tab") r += L'\t';
+            else if (w == "par" || w == "line") r += L'\n';
+            else if (w == "endash") r += L'\x2013';
+            else if (w == "emdash") r += L'\x2014';
+            else if (w == "lquote") r += L'\x2018';
+            else if (w == "rquote") r += L'\x2019';
+            else if (w == "ldblquote") r += L'\x201C';
+            else if (w == "rdblquote") r += L'\x201D';
+            else if (w == "bullet") r += L'\x2022';
+        }
+    }
+    return r;
+}
+// HYPERLINK "https://a.com" \l "part" \o "tip" -> https://a.com#part
+static wstring FieldLink(const wstring& inst) {
+    size_t i = Lower(inst).find(L"hyperlink");
+    if (i == wstring::npos) return wstring();
+    wstring url, part;
+    wchar_t sw = 0;
+    for (i += 9; i < inst.size();) {
+        if (iswspace(inst[i])) { ++i; continue; }
+        if (inst[i] == L'\\' && i + 1 < inst.size() && iswalpha(inst[i + 1]) && (i + 2 >= inst.size() || iswspace(inst[i + 2]))) { sw = static_cast<wchar_t>(towlower(inst[i + 1])); i += 2; continue; }
+        const bool q = inst[i] == L'"';
+        size_t e = q ? inst.find(L'"', i + 1) : i;
+        if (!q) while (e < inst.size() && !iswspace(inst[e])) ++e;
+        e = std::min(e, inst.size());
+        const wstring v = inst.substr(q ? i + 1 : i, e - (q ? i + 1 : i));
+        i = e + (q ? 1 : 0);
+        if (sw == L'l') part = v;
+        else if (!sw && url.empty()) url = v;
+        sw = 0;
+    }
+    if (url.find(L"\\\\\\\\") != wstring::npos) {         // Word doubles backslashes in links to shares
+        wstring u;
+        for (size_t k = 0; k < url.size(); ++k) { u += url[k]; if (url[k] == L'\\' && k + 1 < url.size() && url[k + 1] == L'\\') ++k; }
+        url = u;
+    }
+    return url.empty() || part.empty() ? url : url + L"#" + part;
+}
+// Makes RTF safe and simple: no pictures, embedded files or drawings, and links turned into visible text.
+// Returns false if it can't be read. 'dropped' counts what was left out.
+static bool CleanRtf(const std::string& in, std::string& out, int& dropped, int depth = 0) {
+    if (depth > 100) return false;
+    for (size_t i = 0; i < in.size();) {
+        if (in[i] == '}') return false;
+        if (in[i] == '\\') { if (in.compare(i, 4, "\\bin") == 0 && i + 4 < in.size() && isdigit(static_cast<unsigned char>(in[i + 4]))) return false; out.append(in, i, 2); i += 2; continue; }
+        if (in[i] != '{') { out += in[i++]; continue; }
+        const size_t e = GroupEnd(in, i);
+        if (e == std::string::npos) return false;
+        const std::string w = GroupWord(in, i), inside = in.substr(i + 1, e - i - 2);
+        i = e;
+        if (w == "pict" || w == "shppict" || w == "object" || w == "shp" || w == "do") { ++dropped; continue; }
+        if (w == "nonshppict" || w == "objdata" || w == "themedata" || w == "colorschememapping" || w == "datastore" || w == "latentstyles" || w == "info" || w == "header" || w == "footer" ||
+            w == "headerl" || w == "headerr" || w == "headerf" || w == "footerl" || w == "footerr" || w == "footerf" || w == "footnote" || w == "comment" || w == "annotation") continue;
+        if (w == "field") {
+            wstring url, text;
+            std::string shown;
+            for (size_t k = 0; k < inside.size();) {
+                if (inside[k] == '\\') { k += 2; continue; }
+                if (inside[k] != '{') { ++k; continue; }
+                const size_t end = GroupEnd(inside, k);
+                if (end == std::string::npos) return false;
+                size_t from = 0;
+                const std::string kind = GroupWord(inside, k, &from);
+                if (kind == "fldinst") url = FieldLink(RtfPlain(inside.substr(from, end - 1 - from)));
+                else if (kind == "fldrslt") {
+                    if (!CleanRtf(inside.substr(from, end - 1 - from), shown, dropped, depth + 1)) return false;
+                    text = RtfPlain(shown);
+                }
+                k = end;
+            }
+            const bool link = !url.empty() && ShownLink(text, url) != text;
+            if (link || KindOfLink(Trim(text)) != LinkKind::None) out += "{" + RtfText(link ? ShownLink(text, url) : text) + "}";
+            else out += "{" + shown + "}";
+            continue;
+        }
+        out += '{';
+        if (!CleanRtf(inside, out, dropped, depth + 1)) return false;
+        out += '}';
+    }
+    return true;
+}
+static bool CleanWholeRtf(const std::string& raw, std::string& out, int& dropped) {
+    out.clear();
+    std::string s = raw.substr(0, raw.find('\0'));
+    while (!s.empty() && isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
+    if (s.compare(0, 5, "{\\rtf") != 0 || GroupEnd(s, 0) != s.size()) return false;
+    std::string body;
+    if (!CleanRtf(s.substr(1, s.size() - 2), body, dropped)) return false;
+    out = "{" + body + "}";
+    return true;
+}
+
+// ---- HTML, as browsers and mail programs put it on the clipboard ----
+
+static wstring Unescape(const wstring& s) {
+    static const struct { const wchar_t* name; wchar_t c; } known[] = {
+        { L"amp", L'&' }, { L"lt", L'<' }, { L"gt", L'>' }, { L"quot", L'"' }, { L"apos", L'\'' }, { L"nbsp", L'\xA0' }, { L"ndash", L'\x2013' }, { L"mdash", L'\x2014' },
+        { L"lsquo", L'\x2018' }, { L"rsquo", L'\x2019' }, { L"ldquo", L'\x201C' }, { L"rdquo", L'\x201D' }, { L"bull", L'\x2022' }, { L"hellip", L'\x2026' }, { L"middot", L'\xB7' },
+        { L"copy", L'\xA9' }, { L"reg", L'\xAE' }, { L"trade", L'\x2122' }, { L"rarr", L'\x2192' }, { L"larr", L'\x2190' }, { L"times", L'\xD7' }, { L"deg", L'\xB0' } };
+    wstring r;
+    for (size_t i = 0; i < s.size(); ++i) {
+        const size_t e = s[i] == L'&' ? s.find(L';', i) : wstring::npos;
+        if (e == wstring::npos || e - i > 10) { r += s[i]; continue; }
+        const wstring n = s.substr(i + 1, e - i - 1);
+        unsigned long c = 0;
+        if (n.size() > 1 && n[0] == L'#') c = n[1] == L'x' || n[1] == L'X' ? wcstoul(n.c_str() + 2, nullptr, 16) : wcstoul(n.c_str() + 1, nullptr, 10);
+        else for (const auto& k : known) if (n == k.name) c = k.c;
+        if (c < 32 && c != 9 && c != 10) { r += s[i]; continue; }
+        if (c > 0x10FFFF) c = 0xFFFD;
+        if (c > 0xFFFF) { r += static_cast<wchar_t>(0xD800 + ((c - 0x10000) >> 10)); r += static_cast<wchar_t>(0xDC00 + ((c - 0x10000) & 0x3FF)); }
+        else r += static_cast<wchar_t>(c);
+        i = e;
+    }
+    return r;
+}
+static bool HtmlColor(const wstring& sIn, COLORREF& c) {
+    const wstring s = Lower(Trim(sIn));
+    if (s.size() >= 4 && s[0] == L'#') {
+        const unsigned long v = wcstoul(s.c_str() + 1, nullptr, 16);
+        if (s.size() >= 7) c = RGB(v >> 16 & 255, v >> 8 & 255, v & 255);
+        else c = RGB((v >> 8 & 15) * 17, (v >> 4 & 15) * 17, (v & 15) * 17);
+        return true;
+    }
+    if (s.compare(0, 3, L"rgb") == 0) {
+        int n[3] = {}, k = 0;
+        for (size_t i = 3; i < s.size() && k < 3; ++i) if (iswdigit(s[i])) { n[k++] = std::min(255, _wtoi(s.c_str() + i)); while (i < s.size() && (iswdigit(s[i]) || s[i] == L'.')) ++i; }
+        c = RGB(n[0], n[1], n[2]);
+        return k == 3;
+    }
+    static const struct { const wchar_t* n; COLORREF c; } known[] = { { L"red", RGB(255, 0, 0) }, { L"green", RGB(0, 128, 0) }, { L"blue", RGB(0, 0, 255) }, { L"orange", RGB(255, 165, 0) }, { L"purple", RGB(128, 0, 128) }, { L"gray", RGB(128, 128, 128) }, { L"black", 0 } };
+    for (const auto& k : known) if (s == k.n) { c = k.c; return true; }
+    return false;
+}
+static std::string HtmlToRtf(const wstring& h, int& dropped) {
+    struct Style { bool b = false, i = false, u = false, s = false, hidden = false, pre = false; int size = 20, color = 0; };
+    struct Open { wstring tag; Style before; };
+    struct List { bool numbered; int n; };
+    vector<Open> open;
+    vector<List> lists;
+    vector<COLORREF> colors;
+    Style st;
+    std::string body;
+    bool lineEmpty = true, space = false, inLink = false;
+    wstring href, linkText;
+    auto run = [&](const wstring& t) {
+        if (t.empty()) return;
+        if (lineEmpty) { body += "\\pard"; if (!lists.empty()) body += "\\li" + std::to_string(360 * lists.size()) + "\\fi-240"; body += ' '; lineEmpty = false; }
+        body += "{\\fs" + std::to_string(st.size) + (st.b ? "\\b" : "") + (st.i ? "\\i" : "") + (st.u ? "\\ul" : "") + (st.s ? "\\strike" : "") + (st.color ? "\\cf" + std::to_string(st.color) : "") + " " + RtfText(t) + "}";
+    };
+    auto newline = [&](bool always) { space = false; if (inLink) { linkText += L' '; return; } if (lineEmpty && !always) return; if (lineEmpty) body += "\\pard"; body += "\\par\n"; lineEmpty = true; };
+    auto words = [&](const wstring& raw) {
+        if (st.hidden) return;
+        const wstring t = Unescape(raw);
+        wstring o;
+        for (wchar_t c : t) {
+            if (st.pre && c == L'\n') { if (inLink) linkText += L' '; else { run(o); o.clear(); newline(true); } continue; }
+            if (!st.pre && (c == L' ' || c == L'\t' || c == L'\n' || c == L'\r')) { space = true; continue; }
+            if (c == L'\r') continue;
+            if (space && (!o.empty() || (inLink ? !linkText.empty() : !lineEmpty))) o += L' ';
+            space = false;
+            o += c == L'\xA0' ? L' ' : c;
+        }
+        if (inLink) linkText += o; else run(o);
+    };
+    auto endLink = [&] {
+        if (!inLink) return;
+        inLink = false;
+        const wstring t = ShownLink(linkText, href);
+        run(t);
+        linkText.clear();
+    };
+    for (size_t i = 0; i < h.size();) {
+        if (h[i] != L'<') { const size_t e = std::min(h.find(L'<', i), h.size()); words(h.substr(i, e - i)); i = e; continue; }
+        if (h.compare(i, 4, L"<!--") == 0) { const size_t e = h.find(L"-->", i + 4); i = e == wstring::npos ? h.size() : e + 3; continue; }
+        size_t e = i + 1;
+        for (wchar_t q = 0; e < h.size() && (q || h[e] != L'>'); ++e) { if (q) { if (h[e] == q) q = 0; } else if ((h[e] == L'"' || h[e] == L'\'') && h[e - 1] == L'=') q = h[e]; }
+        const wstring tagText = h.substr(i + 1, e - i - 1);
+        i = std::min(e + 1, h.size());
+        const bool close = !tagText.empty() && tagText[0] == L'/';
+        size_t p = close ? 1 : 0;
+        wstring tag;
+        while (p < tagText.size() && iswalnum(tagText[p])) tag += static_cast<wchar_t>(towlower(tagText[p++]));
+        if (tag.empty()) continue;
+        std::map<wstring, wstring> attr;
+        while (!close && p < tagText.size()) {
+            while (p < tagText.size() && (iswspace(tagText[p]) || tagText[p] == L'/')) ++p;
+            wstring k, v;
+            while (p < tagText.size() && !iswspace(tagText[p]) && tagText[p] != L'=' && tagText[p] != L'/') k += static_cast<wchar_t>(towlower(tagText[p++]));
+            if (k.empty()) { ++p; continue; }
+            if (p < tagText.size() && tagText[p] == L'=') {
+                ++p;
+                const wchar_t q = p < tagText.size() && (tagText[p] == L'"' || tagText[p] == L'\'') ? tagText[p] : L'\0';
+                if (q) { const size_t z = std::min(tagText.find(q, p + 1), tagText.size()); v = tagText.substr(p + 1, z - p - 1); p = z + 1; }
+                else while (p < tagText.size() && !iswspace(tagText[p])) v += tagText[p++];
+            }
+            attr[k] = Unescape(v);
+        }
+        const bool block = tag == L"p" || tag == L"div" || tag == L"tr" || tag == L"table" || tag == L"blockquote" || tag == L"pre" || tag == L"section" || tag == L"article" || tag == L"ul" || tag == L"ol" || tag == L"li"
+            || (tag.size() == 2 && tag[0] == L'h' && tag[1] >= L'1' && tag[1] <= L'6');
+        if (tag == L"br") { if (!st.hidden) newline(true); continue; }
+        if (tag == L"hr") { if (!st.hidden) newline(false); continue; }
+        if (tag == L"img") { if (!st.hidden) ++dropped; continue; }
+        if (tag == L"meta" || tag == L"link" || tag == L"input" || tag == L"wbr" || tag == L"col") continue;
+        if (block && !st.hidden) newline(false);
+        if (close) {
+            if (tag == L"a") endLink();
+            if (tag == L"td" || tag == L"th") { if (!lineEmpty && !inLink) body += "\\tab "; space = false; }
+            if ((tag == L"ul" || tag == L"ol") && !lists.empty()) lists.pop_back();
+            for (size_t k = open.size(); k-- > 0;) if (open[k].tag == tag) { st = open[k].before; open.resize(k); break; }
+            continue;
+        }
+        if (tag == L"script" || tag == L"style") {          // not markup: skip straight to its end
+            const size_t z = Lower(h).find(L"</" + tag, i);
+            const size_t gt = z == wstring::npos ? z : h.find(L'>', z);
+            i = gt == wstring::npos ? h.size() : gt + 1;
+            continue;
+        }
+        open.push_back({ tag, st });
+        if (open.size() > 500) break;
+        if (tag == L"b" || tag == L"strong" || tag == L"th") st.b = true;
+        else if (tag == L"i" || tag == L"em") st.i = true;
+        else if (tag == L"u" || tag == L"ins") st.u = true;
+        else if (tag == L"s" || tag == L"strike" || tag == L"del") st.s = true;
+        else if (tag == L"pre") st.pre = true;
+        else if (tag == L"head" || tag == L"title" || tag == L"template" || tag == L"svg") st.hidden = true;
+        else if (tag.size() == 2 && tag[0] == L'h' && block) { st.b = true; st.size = tag[1] == L'1' ? 30 : tag[1] == L'2' ? 26 : tag[1] == L'3' ? 23 : 20; }
+        const wstring css = Lower(attr[L"style"]);
+        auto prop = [&](const wchar_t* name) {
+            for (size_t at = 0; at < css.size();) {
+                const size_t z = std::min(css.find(L';', at), css.size()), c = css.find(L':', at);
+                if (c < z && Trim(css.substr(at, c - at)) == name) return Trim(css.substr(c + 1, z - c - 1));
+                at = z + 1;
+            }
+            return wstring();
+        };
+        const wstring weight = prop(L"font-weight"), deco = prop(L"text-decoration") + prop(L"text-decoration-line");
+        if (!weight.empty()) st.b = weight.compare(0, 4, L"bold") == 0 || _wtoi(weight.c_str()) >= 600;
+        if (prop(L"font-style") == L"italic") st.i = true;
+        if (tag != L"a" && deco.find(L"underline") != wstring::npos) st.u = true;
+        if (deco.find(L"line-through") != wstring::npos) st.s = true;
+        if (prop(L"display") == L"none" || prop(L"mso-hide") == L"all") st.hidden = true;
+        if (prop(L"white-space").compare(0, 3, L"pre") == 0) st.pre = true;
+        COLORREF c = 0;
+        if (HtmlColor(prop(L"color").empty() ? attr[L"color"] : prop(L"color"), c) && tag != L"a") {
+            auto at = std::find(colors.begin(), colors.end(), c);
+            if (at == colors.end()) { colors.push_back(c); at = colors.end() - 1; }
+            st.color = static_cast<int>(at - colors.begin()) + 1;
+        }
+        if (tag == L"a" && attr.count(L"href") && !st.hidden) {
+            endLink();
+            if (space && !lineEmpty) { run(L" "); space = false; }
+            inLink = true;
+            href = attr[L"href"];
+            linkText.clear();
+        } else if (tag == L"ul" || tag == L"ol") lists.push_back({ tag == L"ol", 0 });
+        else if (tag == L"li" && !st.hidden) {
+            const bool n = !lists.empty() && lists.back().numbered;
+            run((n ? std::to_wstring(++lists.back().n) + L"." : wstring(L"\x2022")) + L" ");
+        }
+    }
+    endLink();
+    while (body.size() > 5 && body.compare(body.size() - 5, 5, "\\par\n") == 0) body.resize(body.size() - 5);
+    std::string r = "{\\rtf1\\ansi\\ansicpg1252\\deff0{\\fonttbl{\\f0 Segoe UI;}}{\\colortbl;";
+    for (COLORREF c : colors) r += "\\red" + std::to_string(GetRValue(c)) + "\\green" + std::to_string(GetGValue(c)) + "\\blue" + std::to_string(GetBValue(c)) + ";";
+    return r + "}\\f0\\fs20 " + body + "}";
+}
+// The clipboard's "HTML Format" starts with a header that says where the copied part is.
+static wstring HtmlFragment(const std::string& s) {
+    auto offset = [&](const char* k) { const size_t a = s.find(k); return a == std::string::npos ? std::string::npos : static_cast<size_t>(strtoul(s.c_str() + a + strlen(k), nullptr, 10)); };
+    size_t a = offset("StartFragment:"), b = offset("EndFragment:");
+    if (a == std::string::npos || b == std::string::npos || a > b || b > s.size()) { a = s.find('<'); b = s.size(); if (a == std::string::npos) return wstring(); }
+    return FromUtf8(s.substr(a, b - a));
+}
+
+// ---------------------------------------------------------------------------
 // Recipes
 // ---------------------------------------------------------------------------
 
@@ -422,9 +845,13 @@ static const FieldInfo kField[fCount] = {
     { L"licenseKeys",   L"License keys (encrypted)",      true },     // held as stored in the file, not as readable text
 };
 
+// These boxes take formatted text. Their formatting is saved beside the text, as "notesRtf" and so on.
+static bool Formatted(int i) { return kField[i].multi && i != fKeys; }
+
 struct Recipe {
     wstring id;
     wstring f[fCount];
+    wstring rtf[fCount];                    // the formatting of the boxes that can have it, blank if there is none
     wstring updated, updatedBy, lastUsed;
     int timesUsed = 0;
     vector<std::pair<wstring, wstring>> extra;      // anything we don't know, kept as it was
@@ -435,7 +862,7 @@ struct Book {
     vector<std::pair<wstring, wstring>> extra;
 };
 static bool SameText(const Recipe& a, const Recipe& b) {
-    for (int i = 0; i < fKeys; ++i) if (a.f[i] != b.f[i]) return false;
+    for (int i = 0; i < fKeys; ++i) if (a.f[i] != b.f[i] || a.rtf[i] != b.rtf[i]) return false;
     return true;
 }
 static bool SameFields(const Recipe& a, const Recipe& b) { return SameText(a, b) && a.f[fKeys] == b.f[fKeys]; }
@@ -468,6 +895,8 @@ static bool ParseBook(const wstring& text, Book& book, wstring& error) {
                     return true;
                 }
             if (k == L"id") return j.Text(r.id);
+            for (int i = 0; i < fCount; ++i)
+                if (Formatted(i) && k == wstring(kField[i].key) + L"Rtf") { if (!j.Text(r.rtf[i])) return false; r.rtf[i] = ToLf(r.rtf[i]); return true; }
             if (k == L"updated") return j.Text(r.updated);
             if (k == L"updatedBy") return j.Text(r.updatedBy);
             if (k == L"lastUsed") return j.Text(r.lastUsed);
@@ -528,6 +957,7 @@ static wstring BookText(const Book& b) {
         t += i ? L",\n    {\n" : L"\n    {\n";
         t += L"      \"id\": " + Quote(r.id);
         for (int k = 0; k < fCount; ++k) t += L",\n      " + Quote(kField[k].key) + L": " + Quote(r.f[k]);
+        for (int k = 0; k < fCount; ++k) if (!r.rtf[k].empty()) t += L",\n      " + Quote(wstring(kField[k].key) + L"Rtf") + L": " + Quote(r.rtf[k]);
         t += L",\n      \"updated\": " + Quote(r.updated) + L",\n      \"updatedBy\": " + Quote(r.updatedBy);
         t += L",\n      \"lastUsed\": " + Quote(r.lastUsed) + L",\n      \"timesUsed\": " + std::to_wstring(r.timesUsed);
         for (const auto& e : r.extra) t += L",\n      " + Quote(e.first) + L": " + e.second;
@@ -606,6 +1036,7 @@ enum class KeyCompare { None, Same, Different, Locked };
 static wstring CompareText(const Recipe& a, const Recipe& b, KeyCompare keys) {
     wstring t = L"A: " + NameOf(a) + L"\nB: " + NameOf(b) + L"\n", same;
     for (int i = 0; i < fKeys; ++i) {
+        if (a.f[i] == b.f[i] && a.rtf[i] != b.rtf[i]) { t += L"\n" + wstring(kField[i].label) + L"\n  The same text, with different formatting\n"; continue; }
         if (a.f[i] == b.f[i]) { if (!a.f[i].empty()) same += (same.empty() ? L"" : L", ") + wstring(kField[i].label); continue; }
         t += L"\n" + wstring(kField[i].label) + L"\n";
         if (!kField[i].multi) {
@@ -639,10 +1070,12 @@ static wstring CompareText(const Recipe& a, const Recipe& b, KeyCompare keys) {
 // Settings and the recipe file
 // ---------------------------------------------------------------------------
 
+static const int kNoPlace = -1000000;       // no position saved yet: let Windows choose
 struct Settings {
     bool dark = true;
     int width = 1240, height = 800;
     bool maximized = false;
+    int left = kNoPlace, top = kNoPlace;
     wstring recipeFile;                     // blank = Recipes.json next to the settings
     wstring savedKey, savedSalt;            // the remembered key, protected by Windows for this account, and the file it fits
 };
@@ -677,6 +1110,8 @@ static DWORD ReadSettings(Settings& s) {
         else if (k == L"width") s.width = std::min(10000, std::max(760, _wtoi(v.c_str())));
         else if (k == L"height") s.height = std::min(10000, std::max(560, _wtoi(v.c_str())));
         else if (k == L"maximized") s.maximized = v == L"true";
+        else if (k == L"left") s.left = _wtoi(v.c_str());
+        else if (k == L"top") s.top = _wtoi(v.c_str());
         else if (k == L"recipeFile") s.recipeFile = Trim(v);
         else if (k == L"savedKey") s.savedKey = v;
         else if (k == L"savedSalt") s.savedSalt = v;
@@ -695,10 +1130,12 @@ static void SaveSettings() {
     if (g_set.width != g_base.width) s.width = g_set.width;
     if (g_set.height != g_base.height) s.height = g_set.height;
     if (g_set.maximized != g_base.maximized) s.maximized = g_set.maximized;
+    if (g_set.left != g_base.left || g_set.top != g_base.top) { s.left = g_set.left; s.top = g_set.top; }
     if (g_set.recipeFile != g_base.recipeFile) s.recipeFile = g_set.recipeFile;
     if (g_set.savedKey != g_base.savedKey || g_set.savedSalt != g_base.savedSalt) { s.savedKey = g_set.savedKey; s.savedSalt = g_set.savedSalt; }
     wstring j = wstring(L"{\r\n  \"theme\": \"") + (s.dark ? L"dark" : L"light") + L"\",\r\n  \"width\": " + std::to_wstring(s.width)
         + L",\r\n  \"height\": " + std::to_wstring(s.height) + L",\r\n  \"maximized\": " + (s.maximized ? L"true" : L"false")
+        + (s.left == kNoPlace || s.top == kNoPlace ? wstring() : L",\r\n  \"left\": " + std::to_wstring(s.left) + L",\r\n  \"top\": " + std::to_wstring(s.top))
         + L",\r\n  \"recipeFile\": " + Quote(s.recipeFile)
         + L",\r\n  \"savedKey\": " + Quote(s.savedKey) + L",\r\n  \"savedSalt\": " + Quote(s.savedSalt) + L"\r\n}\r\n";
     wstring f = SettingsFile(), tmp = f + L".tmp";
@@ -921,13 +1358,257 @@ static vector<int> SelectedRows() {
         if (i < static_cast<int>(g_view.size())) v.push_back(i);
     return v;
 }
+// ---------------------------------------------------------------------------
+// The boxes with formatted text: RichEdit controls
+// ---------------------------------------------------------------------------
+
+static bool g_rich[fCount];                 // which boxes are RichEdits. None are if it isn't available: they are ordinary text boxes then
+static HWND g_scratch;                      // a hidden RichEdit, used to tidy text before it goes anywhere
+static wstring g_shown[fCount];             // what was loaded last
+static wstring g_textWas[fCount], g_rtfWas[fCount];     // the text and formatting when editing began
+static const int kNoteTwips = 200;          // 10 points
+
+// Colors are kept as one of a few kinds, so that red stays red and readable in both themes.
+// Links have a color of their own, which is how their styling is told apart from the user's formatting.
+enum { nText, nRed, nOrange, nGreen, nBlue, nPurple, nGray, nLink, nCount };
+static const COLORREF kNoteDark[nCount]  = { RGB(230, 232, 235), RGB(250, 125, 120), RGB(240, 175, 90), RGB(110, 206, 130), RGB(110, 180, 250), RGB(205, 150, 240), RGB(155, 161, 170), RGB(121, 187, 255) };
+static const COLORREF kNoteLight[nCount] = { RGB(28, 31, 35), RGB(185, 30, 30), RGB(165, 85, 0), RGB(20, 115, 50), RGB(0, 95, 184), RGB(120, 50, 160), RGB(94, 100, 109), RGB(0, 90, 190) };
+static int NoteColorKind(COLORREF c) {
+    for (int i = 0; i < nCount; ++i) if (c == kNoteDark[i] || c == kNoteLight[i]) return i;
+    const int r = GetRValue(c), g = GetGValue(c), b = GetBValue(c), hi = std::max(r, std::max(g, b)), lo = std::min(r, std::min(g, b)), d = hi - lo;
+    if (d < 50) return hi > 80 && hi < 180 ? nGray : nText;
+    const int hue = (hi == r ? 60 * (g - b) / d + 360 : hi == g ? 60 * (b - r) / d + 120 : 60 * (r - g) / d + 240) % 360;
+    return hue < 15 || hue >= 335 ? nRed : hue < 70 ? nOrange : hue < 170 ? nGreen : hue < 255 ? nBlue : nPurple;
+}
+
+struct Stream { std::string* s; size_t at; };
+static DWORD CALLBACK StreamOutProc(DWORD_PTR cookie, LPBYTE p, LONG n, LONG* done) {
+    reinterpret_cast<Stream*>(cookie)->s->append(reinterpret_cast<char*>(p), static_cast<size_t>(n));
+    *done = n;
+    return 0;
+}
+static DWORD CALLBACK StreamInProc(DWORD_PTR cookie, LPBYTE p, LONG n, LONG* done) {
+    Stream* x = reinterpret_cast<Stream*>(cookie);
+    const size_t k = std::min(static_cast<size_t>(n), x->s->size() - x->at);
+    memcpy(p, x->s->data() + x->at, k);
+    x->at += k;
+    *done = static_cast<LONG>(k);
+    return 0;
+}
+static std::string RichOut(HWND h, bool selection) {
+    std::string s;
+    Stream x = { &s, 0 };
+    EDITSTREAM e = { reinterpret_cast<DWORD_PTR>(&x), 0, StreamOutProc };
+    SendMessageW(h, EM_STREAMOUT, SF_RTFNOOBJS | (selection ? SFF_SELECTION : 0), reinterpret_cast<LPARAM>(&e));
+    return s;
+}
+static bool RichIn(HWND h, std::string s, int format) {
+    Stream x = { &s, 0 };
+    EDITSTREAM e = { reinterpret_cast<DWORD_PTR>(&x), 0, StreamInProc };
+    SendMessageW(h, EM_STREAMIN, static_cast<WPARAM>(format), reinterpret_cast<LPARAM>(&e));
+    return e.dwError == 0;
+}
+static LONG RichLength(HWND h) {
+    GETTEXTLENGTHEX q = { GTL_NUMCHARS | GTL_PRECISE, 1200 };
+    return std::max<LONG>(0, static_cast<LONG>(SendMessageW(h, EM_GETTEXTLENGTHEX, reinterpret_cast<WPARAM>(&q), 0)));
+}
+static CHARRANGE RichSel(HWND h) { CHARRANGE r = {}; SendMessageW(h, EM_EXGETSEL, 0, reinterpret_cast<LPARAM>(&r)); return r; }
+static void RichSelect(HWND h, LONG a, LONG b) { CHARRANGE r = { a, b }; SendMessageW(h, EM_EXSETSEL, 0, reinterpret_cast<LPARAM>(&r)); }
+// One character per position, so that positions match the control's own.
+static wstring RichRaw(HWND h) {
+    vector<wchar_t> b(static_cast<size_t>(RichLength(h)) + 2);
+    GETTEXTEX g = { static_cast<DWORD>(b.size() * sizeof(wchar_t)), GT_DEFAULT, 1200, nullptr, nullptr };
+    SendMessageW(h, EM_GETTEXTEX, reinterpret_cast<WPARAM>(&g), reinterpret_cast<LPARAM>(b.data()));
+    return b.data();
+}
+static wstring PlainOf(const wstring& raw) {
+    wstring r;
+    for (size_t i = 0; i < raw.size(); ++i) {
+        const wchar_t c = raw[i];
+        if (c == L'\r') { r += L'\n'; if (i + 1 < raw.size() && raw[i + 1] == L'\n') ++i; }
+        else if (c == L'\n' || c == L'\v' || c == L'\f') r += L'\n';
+        else if (c == L'\t' || c == 7) r += L'\t';
+        else if (c >= 32 && c != 0xFFFC && !(c >= 0xFFF9 && c <= 0xFFFB)) r += c;
+    }
+    return r;
+}
+static wstring RichPlain(HWND h) {
+    wstring r = PlainOf(RichRaw(h));
+    while (!r.empty() && iswspace(r.back())) r.pop_back();
+    return r;
+}
+static CHARFORMAT2W NoteFormat(COLORREF c) {
+    CHARFORMAT2W f = {};
+    f.cbSize = sizeof f;
+    f.dwMask = CFM_BOLD | CFM_ITALIC | CFM_UNDERLINE | CFM_STRIKEOUT | CFM_FACE | CFM_SIZE | CFM_COLOR | CFM_BACKCOLOR | CFM_OFFSET | CFM_HIDDEN | CFM_CHARSET;
+    f.dwEffects = CFE_AUTOBACKCOLOR;
+    f.yHeight = kNoteTwips;
+    f.crTextColor = c;
+    f.bCharSet = DEFAULT_CHARSET;
+    lstrcpynW(f.szFaceName, L"Segoe UI", LF_FACESIZE);
+    return f;
+}
+// Runs 'work' without flicker, and puts the selection, scroll position and read-only state back.
+template <class F> static void Quietly(HWND h, F work) {
+    const CHARRANGE sel = RichSel(h);
+    POINT scroll = {};
+    const bool visible = (GetWindowLongW(h, GWL_STYLE) & WS_VISIBLE) != 0, readOnly = (GetWindowLongW(h, GWL_STYLE) & ES_READONLY) != 0;
+    const LRESULT events = SendMessageW(h, EM_SETEVENTMASK, 0, 0), modified = SendMessageW(h, EM_GETMODIFY, 0, 0);
+    SendMessageW(h, EM_GETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&scroll));
+    if (visible) SendMessageW(h, WM_SETREDRAW, FALSE, 0);                 // turning this back on would show a hidden box
+    if (readOnly) SendMessageW(h, EM_SETREADONLY, FALSE, 0);
+    work();
+    if (readOnly) SendMessageW(h, EM_SETREADONLY, TRUE, 0);
+    RichSelect(h, sel.cpMin, sel.cpMax);
+    SendMessageW(h, EM_SETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&scroll));
+    SendMessageW(h, EM_SETMODIFY, static_cast<WPARAM>(modified), 0);
+    SendMessageW(h, EM_SETEVENTMASK, 0, events);
+    if (visible) { SendMessageW(h, WM_SETREDRAW, TRUE, 0); InvalidateRect(h, nullptr, TRUE); }
+}
+static void RecolorPart(HWND h, const COLORREF* to, LONG a, LONG b) {
+    if (a >= b) return;
+    RichSelect(h, a, b);
+    CHARFORMAT2W f = {};
+    f.cbSize = sizeof f;
+    SendMessageW(h, EM_GETCHARFORMAT, SCF_SELECTION, reinterpret_cast<LPARAM>(&f));
+    if (!(f.dwMask & CFM_COLOR) && b - a > 1) {             // more than one color in here
+        const LONG mid = a + (b - a) / 2;
+        RecolorPart(h, to, a, mid);
+        RecolorPart(h, to, mid, b);
+        return;
+    }
+    const int kind = f.dwEffects & CFE_AUTOCOLOR ? nText : NoteColorKind(f.crTextColor);
+    CHARFORMAT2W n = {};
+    n.cbSize = sizeof n;
+    n.dwMask = CFM_COLOR | CFM_BACKCOLOR | CFM_HIDDEN | (kind == nLink ? CFM_UNDERLINE : 0u);     // link styling comes off here
+    n.dwEffects = CFE_AUTOBACKCOLOR;
+    n.crTextColor = to[kind == nLink ? nText : kind];
+    SendMessageW(h, EM_SETCHARFORMAT, SCF_SELECTION, reinterpret_cast<LPARAM>(&n));
+}
+// Puts every color into the given theme, and styles whatever is a link now.
+static void Paint(HWND h, const COLORREF* to, bool links) {
+    RecolorPart(h, to, 0, RichLength(h) + 1);
+    const wstring t = links ? RichRaw(h) : wstring();
+    for (size_t i = 0; i < t.size();) {
+        size_t e = i;
+        while (e < t.size() && t[e] > 32 && t[e] != L'<' && t[e] != L'>' && t[e] != L'"') ++e;
+        const wstring word = t.substr(i, e - i), link = CleanLink(word);
+        if (!link.empty()) {
+            const LONG a = static_cast<LONG>(i + word.find(link));
+            RichSelect(h, a, a + static_cast<LONG>(link.size()));
+            CHARFORMAT2W n = {};
+            n.cbSize = sizeof n;
+            n.dwMask = CFM_COLOR | CFM_UNDERLINE;
+            n.dwEffects = CFE_UNDERLINE;
+            n.crTextColor = to[nLink];
+            SendMessageW(h, EM_SETCHARFORMAT, SCF_SELECTION, reinterpret_cast<LPARAM>(&n));
+        }
+        i = e + 1;
+    }
+}
+static void Recolor(HWND h, const COLORREF* to, bool links = true) { Quietly(h, [&] { Paint(h, to, links); }); }
+static const COLORREF* NoteColors() { return g_set.dark ? kNoteDark : kNoteLight; }
+
+static void RichSetPlain(HWND h, const wstring& t) {
+    // Streamed as Unicode text, because setting text that starts with {\rtf would be read as RTF.
+    const wstring s = ToCrLf(t);
+    RichIn(h, std::string(reinterpret_cast<const char*>(s.data()), s.size() * sizeof(wchar_t)), SF_TEXT | SF_UNICODE);
+    const CHARFORMAT2W f = NoteFormat(NoteColors()[nText]);
+    SendMessageW(h, EM_SETCHARFORMAT, SCF_ALL, reinterpret_cast<LPARAM>(&f));
+    PARAFORMAT2 p = {};
+    p.cbSize = sizeof p;
+    p.dwMask = PFM_ALIGNMENT | PFM_NUMBERING | PFM_STARTINDENT | PFM_OFFSET;
+    p.wAlignment = PFA_LEFT;
+    RichSelect(h, 0, -1);
+    SendMessageW(h, EM_SETPARAFORMAT, 0, reinterpret_cast<LPARAM>(&p));
+    RichSelect(h, 0, 0);
+}
+static void RichDefaults(HWND h, const COLORREF* colors = NoteColors()) {
+    const CHARFORMAT2W f = NoteFormat(colors[nText]);
+    SendMessageW(h, EM_SETCHARFORMAT, SCF_DEFAULT, reinterpret_cast<LPARAM>(&f));
+}
+// Fills a RichEdit. The formatting is only used if its text is the same as 'plain', which is the
+// one that counts: an older version, or someone editing the file, may have changed just that.
+static void RichLoad(HWND h, const wstring& rtf, const wstring& plain) {
+    Quietly(h, [&] {
+        RichDefaults(h);
+        wstring want = plain;
+        while (!want.empty() && iswspace(want.back())) want.pop_back();
+        std::string clean;
+        int dropped = 0;
+        bool ok = !rtf.empty() && CleanWholeRtf(ToUtf8(rtf), clean, dropped) && RichIn(h, clean, SF_RTF);
+        ok = ok && RichPlain(h) == want;
+        if (!ok) RichSetPlain(h, plain);
+        Paint(h, NoteColors(), true);
+    });
+    RichSelect(h, 0, 0);
+    SendMessageW(h, EM_SCROLLCARET, 0, 0);
+    SendMessageW(h, EM_EMPTYUNDOBUFFER, 0, 0);
+    SendMessageW(h, EM_SETMODIFY, FALSE, 0);
+}
+// Blank if there is no formatting worth keeping. Works on a copy, so the box and its undo list aren't touched.
+static wstring RichFormatting(HWND box) {
+    std::string clean;
+    int dropped = 0;
+    HWND h = g_scratch;
+    RichDefaults(h, kNoteDark);             // always saved in the same colors, so the theme doesn't count as a difference
+    if (RichLength(box) == 0 || !CleanWholeRtf(RichOut(box, false), clean, dropped) || !RichIn(h, clean, SF_RTF)) return wstring();
+    Recolor(h, kNoteDark, false);
+    RichSelect(h, 0, RichLength(h));
+    CHARFORMAT2W f = {};
+    f.cbSize = sizeof f;
+    SendMessageW(h, EM_GETCHARFORMAT, SCF_SELECTION, reinterpret_cast<LPARAM>(&f));
+    PARAFORMAT2 p = {};
+    p.cbSize = sizeof p;
+    SendMessageW(h, EM_GETPARAFORMAT, 0, reinterpret_cast<LPARAM>(&p));
+    const DWORD c = CFM_BOLD | CFM_ITALIC | CFM_UNDERLINE | CFM_STRIKEOUT, all = c | CFM_FACE | CFM_SIZE | CFM_COLOR, q = PFM_ALIGNMENT | PFM_NUMBERING | PFM_STARTINDENT | PFM_OFFSET;
+    if ((f.dwMask & all) == all && !(f.dwEffects & c) && f.yHeight == kNoteTwips && lstrcmpiW(f.szFaceName, L"Segoe UI") == 0 && NoteColorKind(f.crTextColor) == nText
+        && (p.dwMask & q) == q && (p.wAlignment == PFA_LEFT || p.wAlignment == 0) && p.wNumbering == 0 && p.dxStartIndent == 0 && p.dxOffset == 0 && !(p.wEffects & PFE_TABLE)) return wstring();
+    const std::string raw = RichOut(h, false);
+    if (!CleanWholeRtf(raw, clean, dropped) || clean.size() > kMaxRtf) return wstring();
+    wstring r;
+    for (char ch : clean) if (static_cast<unsigned char>(ch) < 127 && ch != '\r' && ch != '\0') r += static_cast<wchar_t>(ch);
+    return r;
+}
+static wstring BoxText(int i) {
+    if (g_rich[i]) return RichPlain(g_box[i]);
+    wstring t = ToLf(WindowText(g_box[i]));
+    while (!t.empty() && iswspace(t.back())) t.pop_back();
+    return t;
+}
+static wstring BoxFormatting(int i) { return g_rich[i] ? RichFormatting(g_box[i]) : wstring(); }
+static void ShowBox(int i) {
+    HWND h = g_box[i];
+    const wstring plain = g_haveCur ? g_cur.f[i] : wstring(), rtf = g_haveCur ? g_cur.rtf[i] : wstring(), key = rtf + L'\x1' + plain;
+    if (!g_rich[i]) { if (WindowText(h) != ToCrLf(plain)) SetWindowTextW(h, ToCrLf(plain).c_str()); return; }
+    wstring want = plain;
+    while (!want.empty() && iswspace(want.back())) want.pop_back();
+    if (key == g_shown[i] && !SendMessageW(h, EM_GETMODIFY, 0, 0) && RichPlain(h) == want) return;
+    RichLoad(h, rtf, plain);
+    g_shown[i] = key;
+}
+// Compared with what the box itself held when editing began, in case it can't show every character in the file.
+static bool BoxChanged(int i) {
+    if (BoxText(i) != g_textWas[i]) return true;
+    return g_rich[i] && SendMessageW(g_box[i], EM_GETMODIFY, 0, 0) && RichFormatting(g_box[i]) != g_rtfWas[i];
+}
+// Puts a box into a recipe, with text and formatting that agree with each other.
+static void TakeBox(int i, Recipe& r) {
+    if (!BoxChanged(i)) { r.f[i] = g_cur.f[i]; r.rtf[i] = g_cur.rtf[i]; return; }
+    r.f[i] = BoxText(i);
+    r.rtf[i] = BoxFormatting(i);
+    if (r.rtf[i].empty()) return;
+    std::string clean;
+    int dropped = 0;
+    RichDefaults(g_scratch);
+    if (CleanWholeRtf(ToUtf8(r.rtf[i]), clean, dropped) && RichIn(g_scratch, clean, SF_RTF) && !RichPlain(g_scratch).empty()) r.f[i] = RichPlain(g_scratch);
+    else r.rtf[i].clear();
+}
+
 static Recipe FromForm() {
     Recipe r = g_cur;
     for (int i = 0; i < fKeys; ++i) {       // license keys are handled when saving
-        wstring t = ToLf(WindowText(g_box[i]));
-        if (!kField[i].multi) t = Trim(t);
-        else while (!t.empty() && iswspace(t.back())) t.pop_back();
-        r.f[i] = t;
+        r.f[i] = kField[i].multi ? BoxText(i) : Trim(ToLf(WindowText(g_box[i])));
     }
     return r;
 }
@@ -939,12 +1620,8 @@ static wstring KeysInForm() {
 static bool Dirty() {
     if (!g_editing) return false;
     if (g_keysEditing && KeysInForm() != g_keysWas) return true;
-    Recipe r = FromForm();
-    for (int i = 0; i < fKeys; ++i) {
-        wstring was = g_cur.f[i];
-        while (!was.empty() && iswspace(was.back())) was.pop_back();
-        if (r.f[i] != (kField[i].multi ? was : Trim(was))) return true;
-    }
+    for (int i = 0; i < fKeys; ++i)
+        if (kField[i].multi ? BoxChanged(i) : Trim(ToLf(WindowText(g_box[i]))) != Trim(g_cur.f[i])) return true;
     return false;
 }
 
@@ -957,6 +1634,7 @@ static void UpdateButtons() {
         SendMessageW(g_box[i], EM_SETREADONLY, !(g_editing && (i != fKeys || g_keysEditing)), 0);
         Enable(g_copy[i], one && !g_cur.f[i].empty());
     }
+    for (int i = 0; i < fCount; ++i) if (g_rich[i]) SendMessageW(g_box[i], EM_SETBKGNDCOLOR, 0, static_cast<LPARAM>(g_editing ? T().input : T().panel));
     Show(g_openMedia, !comparing && !g_editing);
     Enable(g_openMedia, one && !g_cur.f[fMedia].empty());
     const bool hasKeys = !g_cur.f[fKeys].empty();
@@ -978,6 +1656,7 @@ static void UpdateButtons() {
 }
 static void FillForm() {
     for (int i = 0; i < fCount; ++i) {
+        if (Formatted(i)) { ShowBox(i); continue; }
         wstring t = g_haveCur ? ToCrLf(g_cur.f[i]) : wstring();
         if (i == fKeys && !t.empty()) t = wstring(16, L'\x2022');     // hidden until asked for
         if (WindowText(g_box[i]) != t) SetWindowTextW(g_box[i], t.c_str());
@@ -1060,7 +1739,7 @@ static void Reload() {
 }
 static void ReloadIfChanged() {
     if (g_editing) return;                  // a save will check for changes itself
-    if (!SameTime(FileTimeOf(RecipeFile()), g_bookTime)) Reload();
+    if (!g_bookError.empty() || !SameTime(FileTimeOf(RecipeFile()), g_bookTime)) Reload();     // a file that was in use may be fine now
 }
 
 static int Ask(const wstring& text, UINT flags) { return MessageBoxW(g_wnd, text.c_str(), kAppName, flags); }
@@ -1237,6 +1916,7 @@ static void StartEdit(bool isNew, int focus) {
     g_keysWas.clear();
     g_editSalt = g_book.crypt.salt;
     FillForm();
+    for (int i = 0; i < fCount; ++i) if (Formatted(i)) { g_textWas[i] = BoxText(i); g_rtfWas[i] = BoxFormatting(i); }
     UpdateButtons();
     SetFocus(g_box[focus]);
     SendMessageW(g_box[focus], EM_SETSEL, 0, kField[focus].multi ? 0 : -1);
@@ -1252,7 +1932,7 @@ static void NewRecipe() {
 static void DuplicateRecipe() {
     if (!g_haveCur) return;
     Recipe r;                               // same instructions, no history
-    for (int i = 0; i < fCount; ++i) r.f[i] = g_cur.f[i];
+    for (int i = 0; i < fCount; ++i) { r.f[i] = g_cur.f[i]; r.rtf[i] = g_cur.rtf[i]; }
     SelectId(L"");
     g_cur = r;
     FillForm();
@@ -1268,6 +1948,7 @@ static void EndEdit(const wstring& select) {
 }
 static bool SaveEdit() {
     Recipe r = FromForm();
+    for (int i = 0; i < fCount; ++i) if (Formatted(i)) TakeBox(i, r);
     if (r.f[fTitle].empty()) { SetStatus(L"Give the recipe a title first."); SetFocus(g_box[fTitle]); return false; }
     wstring keys = g_keysEditing ? KeysInForm() : wstring();
     const bool keysChanged = g_keysEditing && keys != g_keysWas;
@@ -1390,6 +2071,19 @@ static void CopyWithStatus(const wstring& t, const wstring& what, bool secret = 
 }
 // Double-clicking a line in "Settings to enter" or in the shown license keys copies only its value.
 static void CopyLineValue(HWND h, LPARAM at) {
+    if (g_rich[fSettings] && h == g_box[fSettings]) {
+        POINTL p = { GET_X_LPARAM(at), GET_Y_LPARAM(at) };
+        const wstring t = RichRaw(h);
+        size_t a = static_cast<size_t>(std::max<LRESULT>(0, SendMessageW(h, EM_CHARFROMPOS, 0, reinterpret_cast<LPARAM>(&p))));
+        a = std::min(a, t.size());
+        while (a > 0 && !wcschr(L"\r\n\v\f", t[a - 1])) --a;
+        const size_t b = std::min(t.find_first_of(L"\r\n\v\f", a), t.size());
+        const wstring v = ValueOfLine(t.substr(a, b - a));
+        if (v.empty()) return;
+        RichSelect(h, static_cast<LONG>(a), static_cast<LONG>(b));
+        CopyWithStatus(v, L"\"" + v + L"\"");
+        return;
+    }
     int line = HIWORD(SendMessageW(h, EM_CHARFROMPOS, 0, at));
     int start = static_cast<int>(SendMessageW(h, EM_LINEINDEX, static_cast<WPARAM>(line), 0));
     // Work from the text itself, since long lines are wrapped on screen.
@@ -1404,18 +2098,333 @@ static void CopyLineValue(HWND h, LPARAM at) {
     const bool secret = h == g_box[fKeys];
     CopyWithStatus(v, secret ? wstring(L"the license key.") : L"\"" + v + L"\"", secret);
 }
-// Opens the folder that holds the media. Never runs anything from it.
-static void OpenMedia() {
-    wstring p = g_cur.f[fMedia];
+// Shows a file or folder in File Explorer. Never runs anything.
+static void ShowInExplorer(wstring p, const wchar_t* ifBad) {
     if (p.size() > 1 && p.front() == L'"' && p.back() == L'"') p = p.substr(1, p.size() - 2);
     const bool unc = p.compare(0, 2, L"\\\\") == 0, drive = p.size() > 2 && iswalpha(p[0]) && p[1] == L':' && p[2] == L'\\';
-    if ((!unc && !drive) || p.find(L'"') != wstring::npos) { SetStatus(L"The media path has to start with \\\\server\\share or a drive letter."); return; }
+    if ((!unc && !drive) || p.find(L'"') != wstring::npos) { SetStatus(ifBad); return; }
     HCURSOR old = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
     DWORD a = GetFileAttributesW(p.c_str()), e = GetLastError();
     SetCursor(old);
     if (a == INVALID_FILE_ATTRIBUTES) { SetStatus(L"Can't open " + p + L": " + ErrorText(e)); return; }
     wstring args = (a & FILE_ATTRIBUTE_DIRECTORY ? L"\"" : L"/select,\"") + p + L"\"";
     if (reinterpret_cast<INT_PTR>(ShellExecuteW(g_wnd, L"open", L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL)) <= 32) SetStatus(L"Couldn't open File Explorer.");
+}
+static void OpenMedia() { ShowInExplorer(g_cur.f[fMedia], L"The media path has to start with \\\\server\\share or a drive letter."); }
+
+// ---- Formatted boxes: links, copy and paste ----
+
+// A link ends at a space, but a path may not: \\srv\media\Auto CAD.zip. This takes the longest part of the line that exists.
+static wstring LongestPath(const wstring& link, const wstring& line) {
+    wstring t = line.substr(0, line.find_first_of(L"\"<>|\t"));
+    HCURSOR old = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
+    for (int i = 0; i < 20 && t.size() > link.size(); ++i) {
+        while (t.size() > link.size() && wcschr(L" .,;:!?'", t.back())) t.pop_back();
+        if (t.size() <= link.size()) break;
+        if (GetFileAttributesW(t.c_str()) != INVALID_FILE_ATTRIBUTES) { SetCursor(old); return t; }
+        const DWORD e = GetLastError();
+        if (e != ERROR_FILE_NOT_FOUND && e != ERROR_PATH_NOT_FOUND && e != ERROR_INVALID_NAME && e != ERROR_BAD_PATHNAME && e != ERROR_BAD_NET_NAME) break;      // the server can't be reached: don't keep asking
+        t = t.substr(0, t.find_last_of(L' '));
+    }
+    SetCursor(old);
+    return link;
+}
+// The text from the start of the link at 'pos' to the end of its line.
+static wstring RestOfLine(HWND h, LONG pos) {
+    const wstring t = RichRaw(h), link = LinkAt(t, static_cast<size_t>(std::max<LONG>(0, pos)));
+    size_t a = std::min(static_cast<size_t>(std::max<LONG>(0, pos)), t.size());
+    while (a > 0 && t[a - 1] > 32 && !wcschr(L"<>\"", t[a - 1])) --a;
+    a = link.empty() ? wstring::npos : t.find(link, a);
+    return a == wstring::npos ? wstring() : t.substr(a, std::min(t.find_first_of(L"\r\n\v\f\a", a), t.size()) - a);
+}
+static void OpenLink(const wstring& found, const wstring& line = wstring()) {
+    const LinkKind k = KindOfLink(found);
+    if (k == LinkKind::Path) { ShowInExplorer(Starts(found, L"file:") || found.find(L"%20") != wstring::npos ? PathOfLink(found) : LongestPath(found, line), L"That link can't be opened."); return; }
+    if (k != LinkKind::Web) { SetStatus(L"There's no link here that can be opened."); return; }
+    const wstring url = Starts(found, L"www.") ? L"https://" + found : found;
+    SetStatus(reinterpret_cast<INT_PTR>(ShellExecuteW(g_wnd, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) > 32 ? L"Opened " + url : L"Couldn't open " + url);
+}
+static wstring LinkAtCaret(HWND h) { return LinkAt(RichRaw(h), static_cast<size_t>(std::max<LONG>(0, RichSel(h).cpMin))); }
+
+static UINT RtfFormat() { static const UINT f = RegisterClipboardFormatW(L"Rich Text Format"); return f; }
+static UINT HtmlFormat() { static const UINT f = RegisterClipboardFormatW(L"HTML Format"); return f; }
+static bool OpenClip() {
+    for (int i = 0; i < 5; ++i) { if (OpenClipboard(g_wnd)) return true; Sleep(30); }       // remote sessions often hold it briefly
+    return false;
+}
+static std::string ClipBytes(UINT format) {
+    std::string s;
+    if (HANDLE h = GetClipboardData(format))
+        if (const char* p = static_cast<const char*>(GlobalLock(h))) { s.assign(p, std::min<size_t>(GlobalSize(h), 32u * 1024 * 1024)); GlobalUnlock(h); }
+    return s;
+}
+static bool PutClip(UINT format, const void* data, size_t n) {
+    HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, n);
+    if (!h) return false;
+    if (void* p = GlobalLock(h)) { memcpy(p, data, n); GlobalUnlock(h); }
+    if (SetClipboardData(format, h)) return true;
+    GlobalFree(h);
+    return false;
+}
+// Copies as text and as RTF. Colors go out as they look on white paper, whatever the theme.
+static bool CopyRich(const std::string& rtf, wstring text = wstring()) {
+    std::string clean, out;
+    int dropped = 0;
+    RichDefaults(g_scratch, kNoteLight);
+    if (!CleanWholeRtf(rtf, clean, dropped) || !RichIn(g_scratch, clean, SF_RTF)) return false;
+    Recolor(g_scratch, kNoteLight);
+    if (text.empty()) text = RichPlain(g_scratch);
+    text = ToCrLf(text);
+    out = RichOut(g_scratch, false);
+    if (text.empty() || !OpenClip()) return false;
+    EmptyClipboard();
+    const bool ok = PutClip(CF_UNICODETEXT, text.c_str(), (text.size() + 1) * sizeof(wchar_t));
+    PutClip(RtfFormat(), out.c_str(), out.size() + 1);
+    CloseClipboard();
+    return ok;
+}
+static void CopySelection(HWND h, bool cut) {
+    const CHARRANGE r = RichSel(h);
+    if (r.cpMin == r.cpMax) return;
+    const wstring raw = RichRaw(h);
+    const size_t from = std::min(static_cast<size_t>(std::max<LONG>(0, r.cpMin)), raw.size()), to = std::min(static_cast<size_t>(std::max<LONG>(0, r.cpMax)), raw.size());
+    const wstring text = PlainOf(raw.substr(from, to - from));          // spaces at the end count too
+    if (text.empty()) return;
+    if (!CopyRich(RichOut(h, true), text)) { SetStatus(L"The clipboard is busy, so nothing was copied. Try again."); return; }
+    if (cut && !(GetWindowLongW(h, GWL_STYLE) & ES_READONLY)) SendMessageW(h, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(L""));
+}
+// Moves the tidied text from the scratch control into the box, as one step to undo.
+static bool InsertScratch(HWND h, bool checkSize, bool& tooLong) {
+    LONG end = RichLength(g_scratch);
+    const wstring raw = RichRaw(g_scratch);
+    while (end > 0 && static_cast<size_t>(end) <= raw.size() && (raw[static_cast<size_t>(end) - 1] == L'\r' || raw[static_cast<size_t>(end) - 1] == L'\n')) --end;
+    if (end == 0) return false;
+    RichSelect(g_scratch, 0, end);
+    std::string out;
+    int dropped = 0;
+    if (!CleanWholeRtf(RichOut(g_scratch, true), out, dropped)) return false;
+    tooLong = checkSize && out.size() + RichOut(h, false).size() > kMaxRtf;
+    if (tooLong) return false;
+    const size_t first = out.find("\\pard");      // don't take on the style of the text being replaced
+    if (first != std::string::npos) out.insert(first + 5, "\\b0\\i0\\ulnone\\strike0");
+    const CHARRANGE sel = RichSel(h);
+    const bool all = sel.cpMin == 0 && sel.cpMax >= RichLength(h), lines = raw.substr(0, static_cast<size_t>(end)).find(L'\r') != wstring::npos;
+    if (!RichIn(h, out, SF_RTF | SFF_SELECTION)) return false;
+    if (all || lines) {                     // the last line keeps its own indent, not that of what was there before
+        PARAFORMAT2 p = {}, now = {};
+        p.cbSize = now.cbSize = sizeof p;
+        RichSelect(g_scratch, end, end);
+        SendMessageW(g_scratch, EM_GETPARAFORMAT, 0, reinterpret_cast<LPARAM>(&p));
+        SendMessageW(h, EM_GETPARAFORMAT, 0, reinterpret_cast<LPARAM>(&now));
+        p.dwMask = PFM_STARTINDENT | PFM_OFFSET | PFM_NUMBERING | PFM_ALIGNMENT;
+        if (now.dxStartIndent != p.dxStartIndent || now.dxOffset != p.dxOffset || now.wNumbering != p.wNumbering || now.wAlignment != p.wAlignment) SendMessageW(h, EM_SETPARAFORMAT, 0, reinterpret_cast<LPARAM>(&p));
+    }
+    SendMessageW(h, EM_SETMODIFY, TRUE, 0);
+    SendMessageW(h, EM_SCROLLCARET, 0, 0);
+    return true;
+}
+static void PasteInto(HWND h, bool textOnly) {
+    if (GetWindowLongW(h, GWL_STYLE) & ES_READONLY) { SetStatus(L"Press Edit first (Ctrl+E)."); return; }
+    if (!OpenClip()) { SetStatus(L"The clipboard is busy. Try again."); return; }
+    std::string rtf, html, uni;
+    if (!textOnly) { rtf = ClipBytes(RtfFormat()); if (rtf.empty()) html = ClipBytes(HtmlFormat()); }
+    uni = ClipBytes(CF_UNICODETEXT);
+    CloseClipboard();
+    wstring text(reinterpret_cast<const wchar_t*>(uni.data()), uni.size() / sizeof(wchar_t));
+    text = text.substr(0, text.find(L'\0'));
+    const wstring one = Trim(text);
+    const bool bareLink = !one.empty() && CleanLink(one) == one;        // goes in as it is
+    int dropped = 0;
+    std::string in, clean;
+    if (!bareLink && !rtf.empty()) in = rtf;
+    else if (!bareLink && !html.empty()) in = HtmlToRtf(HtmlFragment(html), dropped);
+    bool tooLong = false;
+    if (!in.empty() && CleanWholeRtf(in, clean, dropped)) {
+        clean.insert(clean.size() - 1, "\\par");         // closes the last paragraph, or its indent is ignored
+        RichDefaults(g_scratch);
+        if (RichIn(g_scratch, clean, SF_RTF) && !RichPlain(g_scratch).empty()) {
+            Recolor(g_scratch, NoteColors());
+            if (InsertScratch(h, true, tooLong)) {
+                SetStatus(dropped ? L"Pasted without " + std::to_wstring(dropped) + (dropped == 1 ? L" picture or embedded item." : L" pictures or embedded items.") + L" These boxes hold text only." : wstring(L"Pasted."));
+                return;
+            }
+        }
+    }
+    if (one.empty()) { SetStatus(L"There's no text on the clipboard."); return; }
+    const wstring say = tooLong ? L"Pasted as plain text, because there's too much formatting." : L"Pasted.";
+    RichSetPlain(g_scratch, ToLf(bareLink ? one : text));
+    Recolor(g_scratch, NoteColors());
+    if (!InsertScratch(h, false, tooLong)) { SendMessageW(h, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(text.c_str())); SendMessageW(h, EM_SETMODIFY, TRUE, 0); }
+    SetStatus(say);
+}
+// Text typed at the end of a link, or over one, shouldn't look like part of it.
+static void LeaveLink(HWND h) {
+    CHARFORMAT2W f = {};
+    f.cbSize = sizeof f;
+    SendMessageW(h, EM_GETCHARFORMAT, SCF_SELECTION, reinterpret_cast<LPARAM>(&f));
+    CHARRANGE sel = RichSel(h);
+    const bool mixed = !(f.dwMask & CFM_COLOR);
+    if (!mixed && ((f.dwEffects & CFE_AUTOCOLOR) || NoteColorKind(f.crTextColor) != nLink)) return;
+    if (sel.cpMin != sel.cpMax) {
+        SendMessageW(h, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(L""));
+        sel = RichSel(h);
+        SendMessageW(h, EM_GETCHARFORMAT, SCF_SELECTION, reinterpret_cast<LPARAM>(&f));
+        if ((f.dwEffects & CFE_AUTOCOLOR) || NoteColorKind(f.crTextColor) != nLink) return;
+    }
+    const wstring t = RichRaw(h);
+    const size_t at = static_cast<size_t>(std::max<LONG>(0, sel.cpMin));
+    if (at > 0 && at < t.size() && t[at] > 32 && !wcschr(L"<>\"", t[at]) && !LinkAt(t, at).empty()) return;     // in the middle of a link: it stays a link
+    CHARFORMAT2W n = {};
+    n.cbSize = sizeof n;
+    n.dwMask = CFM_COLOR | CFM_UNDERLINE;
+    n.crTextColor = NoteColors()[nText];
+    SendMessageW(h, EM_SETCHARFORMAT, SCF_SELECTION, reinterpret_cast<LPARAM>(&n));
+}
+static void ToggleStyle(HWND h, DWORD mask, DWORD effect) {
+    if (RichSel(h).cpMin == RichSel(h).cpMax) LeaveLink(h);
+    CHARFORMAT2W f = {};
+    f.cbSize = sizeof f;
+    SendMessageW(h, EM_GETCHARFORMAT, SCF_SELECTION, reinterpret_cast<LPARAM>(&f));
+    const bool on = (f.dwMask & mask) && (f.dwEffects & effect);
+    CHARFORMAT2W n = {};
+    n.cbSize = sizeof n;
+    n.dwMask = mask;
+    n.dwEffects = on ? 0 : effect;
+    SendMessageW(h, EM_SETCHARFORMAT, SCF_SELECTION, reinterpret_cast<LPARAM>(&n));
+}
+static void RichMenu(HWND h, POINT pt) {
+    const bool edit = !(GetWindowLongW(h, GWL_STYLE) & ES_READONLY);
+    CHARRANGE r = RichSel(h);
+    if (pt.x == -1 && pt.y == -1) {                         // opened from the keyboard
+        POINTL at = {};
+        SendMessageW(h, EM_POSFROMCHAR, reinterpret_cast<WPARAM>(&at), r.cpMin);
+        pt = { at.x, at.y + S(18) };
+        ClientToScreen(h, &pt);
+    } else if (r.cpMin == r.cpMax) {
+        POINT c = pt;
+        ScreenToClient(h, &c);
+        POINTL at = { c.x, c.y };
+        const LONG pos = static_cast<LONG>(SendMessageW(h, EM_CHARFROMPOS, 0, reinterpret_cast<LPARAM>(&at)));
+        RichSelect(h, pos, pos);
+        r = RichSel(h);
+    }
+    const wstring link = LinkAtCaret(h);
+    auto on = [](bool b) { return static_cast<UINT>(b ? MF_STRING : MF_STRING | MF_GRAYED); };
+    HMENU m = CreatePopupMenu();
+    AppendMenuW(m, on(!link.empty()), 1, L"Open link");
+    AppendMenuW(m, on(!link.empty()), 2, L"Copy link");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, on(edit && r.cpMin != r.cpMax), 3, L"Cut\tCtrl+X");
+    AppendMenuW(m, on(r.cpMin != r.cpMax), 4, L"Copy\tCtrl+C");
+    AppendMenuW(m, on(edit), 5, L"Paste\tCtrl+V");
+    AppendMenuW(m, on(edit), 6, L"Paste as plain text\tCtrl+Shift+V");
+    AppendMenuW(m, MF_STRING, 7, L"Select all\tCtrl+A");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, on(edit), 8, L"Bold\tCtrl+B");
+    AppendMenuW(m, on(edit), 9, L"Italic\tCtrl+I");
+    AppendMenuW(m, on(edit), 10, L"Underline\tCtrl+U");
+    AppendMenuW(m, on(edit && SendMessageW(h, EM_CANUNDO, 0, 0)), 11, L"Undo\tCtrl+Z");
+    const int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, g_wnd, nullptr);
+    DestroyMenu(m);
+    switch (cmd) {
+    case 1: OpenLink(link, RestOfLine(h, RichSel(h).cpMin)); break;
+    case 2: CopyWithStatus(link, link); break;
+    case 3: CopySelection(h, true); break;
+    case 4: CopySelection(h, false); break;
+    case 5: PasteInto(h, false); break;
+    case 6: PasteInto(h, true); break;
+    case 7: RichSelect(h, 0, -1); break;
+    case 8: ToggleStyle(h, CFM_BOLD, CFE_BOLD); break;
+    case 9: ToggleStyle(h, CFM_ITALIC, CFE_ITALIC); break;
+    case 10: ToggleStyle(h, CFM_UNDERLINE, CFE_UNDERLINE); break;
+    case 11: SendMessageW(h, EM_UNDO, 0, 0); break;
+    default: break;
+    }
+}
+// The link under the mouse. The control reports the nearest character, so check that it's really there.
+static wstring LinkAtPoint(HWND h, POINT p, LONG* where = nullptr) {
+    POINTL at = { p.x, p.y }, a = {}, b = {};
+    const LONG pos = static_cast<LONG>(SendMessageW(h, EM_CHARFROMPOS, 0, reinterpret_cast<LPARAM>(&at)));
+    if (pos < 0) return wstring();
+    if (where) *where = pos;
+    SendMessageW(h, EM_POSFROMCHAR, reinterpret_cast<WPARAM>(&a), pos);
+    SendMessageW(h, EM_POSFROMCHAR, reinterpret_cast<WPARAM>(&b), pos + 1);
+    if (p.y < a.y - S(2) || p.y > a.y + S(24) || p.x < a.x - S(12) || p.x > std::max(a.x, b.y == a.y ? b.x : a.x) + S(12)) return wstring();
+    return LinkAt(RichRaw(h), static_cast<size_t>(pos));
+}
+static wstring g_pressed;                   // the link the mouse button went down on
+static wstring g_openLine;                  // the rest of its line
+static wstring g_openSoon;                  // a link clicked in "Settings to enter", where a double-click copies instead
+static const UINT_PTR kOpenTimer = 0x5242;
+static LRESULT CALLBACK RichProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR) {
+    const bool ctrl = GetKeyState(VK_CONTROL) < 0 && GetKeyState(VK_MENU) >= 0, shift = GetKeyState(VK_SHIFT) < 0, edit = !(GetWindowLongW(h, GWL_STYLE) & ES_READONLY);
+    switch (m) {
+    case WM_GETDLGCODE:
+        if (w == VK_TAB && !ctrl) return DLGC_WANTCHARS | DLGC_WANTARROWS;      // Tab moves on, as in the other boxes
+        return DefSubclassProc(h, m, w, l) & ~static_cast<LRESULT>(DLGC_HASSETSEL);     // and doesn't select everything on arrival
+    case WM_LBUTTONDOWN:
+        g_pressed = LinkAtPoint(h, { GET_X_LPARAM(l), GET_Y_LPARAM(l) });
+        if (edit && ctrl && !g_pressed.empty()) { SetFocus(h); return 0; }      // Ctrl+click would select the sentence
+        break;
+    case WM_LBUTTONUP: {
+        const LRESULT r = DefSubclassProc(h, m, w, l);
+        LONG at = 0;
+        const wstring link = LinkAtPoint(h, { GET_X_LPARAM(l), GET_Y_LPARAM(l) }, &at), was = g_pressed;
+        g_pressed.clear();
+        const CHARRANGE sel = RichSel(h);
+        if (link.empty() || link != was || (sel.cpMin != sel.cpMax && !(edit && ctrl))) return r;      // selecting text, not clicking
+        if (edit && !ctrl) SetStatus(L"Hold Ctrl and click to open a link while you're editing.");
+        else if (!edit && h == g_box[fSettings]) { g_openSoon = link; g_openLine = RestOfLine(h, at); SetTimer(h, kOpenTimer, GetDoubleClickTime(), nullptr); }
+        else OpenLink(link, RestOfLine(h, at));
+        return r;
+    }
+    case WM_LBUTTONDBLCLK:
+        if (g_editing || h != g_box[fSettings]) break;
+        KillTimer(h, kOpenTimer);
+        CopyLineValue(h, l);
+        return 0;
+    case WM_TIMER:
+        if (w != kOpenTimer) break;
+        KillTimer(h, kOpenTimer);
+        OpenLink(wstring(g_openSoon), wstring(g_openLine));
+        return 0;
+    case WM_SETCURSOR:
+        if (LOWORD(l) == HTCLIENT && (!edit || ctrl)) {
+            POINT p;
+            if (GetCursorPos(&p) && ScreenToClient(h, &p) && !LinkAtPoint(h, p).empty()) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return TRUE; }
+        }
+        break;
+    case WM_PASTE: PasteInto(h, false); return 0;
+    case WM_COPY: CopySelection(h, false); return 0;
+    case WM_CUT: CopySelection(h, true); return 0;
+    case WM_CONTEXTMENU: RichMenu(h, { GET_X_LPARAM(l), GET_Y_LPARAM(l) }); return 0;
+    case WM_KEYDOWN:
+        if (w == VK_ESCAPE) return 0;
+        if (w == VK_RETURN && !edit) { const wstring u = LinkAtCaret(h); if (!u.empty()) OpenLink(u, RestOfLine(h, RichSel(h).cpMin)); return 0; }
+        if (w == VK_RETURN) LeaveLink(h);
+        if (shift && w == VK_INSERT) { PasteInto(h, false); return 0; }
+        if (shift && !ctrl && w == VK_DELETE) { CopySelection(h, true); return 0; }
+        if (ctrl) switch (w) {
+        case 'V': PasteInto(h, shift); return 0;
+        case 'C': case VK_INSERT: CopySelection(h, false); return 0;
+        case 'X': CopySelection(h, true); return 0;
+        case 'A': RichSelect(h, 0, -1); return 0;
+        case 'B': if (edit) ToggleStyle(h, CFM_BOLD, CFE_BOLD); return 0;
+        case 'I': if (edit) ToggleStyle(h, CFM_ITALIC, CFE_ITALIC); return 0;
+        case 'U': if (edit) ToggleStyle(h, CFM_UNDERLINE, CFE_UNDERLINE); return 0;
+        default: break;
+        }
+        break;
+    case WM_CHAR:
+        if (w == VK_ESCAPE || (ctrl && w < 32 && w != VK_RETURN)) return 0;
+        if (edit && w >= 32) LeaveLink(h);
+        break;
+    case WM_IME_STARTCOMPOSITION:
+        if (edit) LeaveLink(h);
+        break;
+    default: break;
+    }
+    return DefSubclassProc(h, m, w, l);
 }
 static void UseFile(const wstring& f) {
     g_set.recipeFile = f;
@@ -1540,12 +2549,17 @@ static void Layout() {
     if (d) EndDeferWindowPos(d);
     InvalidateRect(g_wnd, nullptr, TRUE);
 }
+static bool RichBox(HWND h) {
+    if (h == g_scratch) return true;
+    for (int i = 0; i < fCount; ++i) if (g_rich[i] && g_box[i] == h) return true;
+    return false;
+}
 static void MakeFonts() {
     for (HFONT f : { g_font, g_bold }) if (f) DeleteObject(f);
     auto make = [](int weight) { return CreateFontW(-S(13), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI"); };
     g_font = make(FW_NORMAL);
     g_bold = make(FW_SEMIBOLD);
-    for (HWND c = GetWindow(g_wnd, GW_CHILD); c; c = GetWindow(c, GW_HWNDNEXT)) SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(g_font), FALSE);
+    for (HWND c = GetWindow(g_wnd, GW_CHILD); c; c = GetWindow(c, GW_HWNDNEXT)) if (!RichBox(c)) SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(g_font), FALSE);
     auto margins = [](HWND c) { SendMessageW(c, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(S(6), S(6))); };
     margins(g_search);
     margins(g_compare);
@@ -1565,6 +2579,13 @@ static void ApplyTheme() {
     ListView_SetBkColor(g_list, T().panel);
     ListView_SetTextBkColor(g_list, CLR_NONE);
     ListView_SetTextColor(g_list, T().text);
+    for (int i = 0; i < fCount; ++i) {
+        if (!g_rich[i]) continue;
+        RichDefaults(g_box[i]);
+        Recolor(g_box[i], NoteColors());
+        SendMessageW(g_box[i], EM_SETBKGNDCOLOR, 0, static_cast<LPARAM>(g_editing ? T().input : T().panel));
+        SendMessageW(g_box[i], EM_EMPTYUNDOBUFFER, 0, 0);       // or Undo would bring back the other theme's colors
+    }
     SetWindowTextW(g_theme, g_set.dark ? L"Light" : L"Dark");
     RedrawWindow(g_wnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME);
 }
@@ -1643,7 +2664,29 @@ static LRESULT CALLBACK ListProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, D
     }
     return DefSubclassProc(h, m, w, l);
 }
+static void CopyKeyText(HWND h, bool cut) {
+    DWORD a = 0, b = 0;
+    SendMessageW(h, EM_GETSEL, reinterpret_cast<WPARAM>(&a), reinterpret_cast<LPARAM>(&b));
+    wstring t = WindowText(h);
+    if (a < b && b <= t.size() && (g_keysShown || g_keysEditing)) {
+        wstring part = t.substr(a, b - a);
+        const bool ok = CopyText(part, true);
+        SetStatus(ok ? L"Copied the selected text." : L"The clipboard is busy, so nothing was copied. Try again.");
+        if (ok && cut && g_keysEditing) SendMessageW(h, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(L""));
+        Wipe(part);
+    }
+    Wipe(t);
+}
 static LRESULT CALLBACK EditProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR) {
+    if (h == g_box[fKeys]) {                // license keys stay out of the clipboard history, however they're copied
+        const bool ctrl = GetKeyState(VK_CONTROL) < 0 && GetKeyState(VK_MENU) >= 0, shift = GetKeyState(VK_SHIFT) < 0;
+        if (m == WM_COPY || m == WM_CUT) { CopyKeyText(h, m == WM_CUT); return 0; }
+        if (m == WM_KEYDOWN && ctrl && (w == 'C' || w == VK_INSERT)) { CopyKeyText(h, false); return 0; }
+        if (m == WM_KEYDOWN && ((ctrl && w == 'X') || (shift && !ctrl && w == VK_DELETE))) { CopyKeyText(h, true); return 0; }
+        if (m == WM_CHAR && (w == 3 || w == 24)) return 0;
+    }
+    // Moving into a long box with Tab shouldn't select it all, where one key would replace everything.
+    if (m == WM_GETDLGCODE && (GetWindowLongW(h, GWL_STYLE) & ES_MULTILINE)) return DefSubclassProc(h, m, w, l) & ~static_cast<LRESULT>(DLGC_HASSETSEL);
     if (m == WM_KEYDOWN && w == 'A' && GetKeyState(VK_CONTROL) < 0) { SendMessageW(h, EM_SETSEL, 0, -1); return 0; }
     if (m == WM_CHAR && w == 1) return 0;
     if ((m == WM_KEYDOWN || m == WM_CHAR) && w == VK_ESCAPE) {              // a multi-line box would close the whole window
@@ -1683,13 +2726,26 @@ static void CreateControls() {
     g_save    = make(L"BUTTON", L"Save", BS_OWNERDRAW, idSave);
     g_cancel  = make(L"BUTTON", L"Cancel", BS_OWNERDRAW, idCancel);
     g_compare = make(L"EDIT", L"", many | ES_READONLY, idCompare);
+    static const HMODULE rich = LoadLibraryExW(L"Msftedit.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    g_scratch = rich ? CreateWindowExW(0, MSFTEDIT_CLASS, L"", WS_CHILD | ES_MULTILINE | ES_NOOLEDRAGDROP, 0, 0, 400, 100, g_wnd, nullptr, g_inst, nullptr) : nullptr;
+    if (g_scratch) SendMessageW(g_scratch, EM_EXLIMITTEXT, 0, 4000000);
     for (int i = 0; i < fCount; ++i) {
-        g_box[i] = make(L"EDIT", L"", kField[i].multi ? many : one, idField + i);
-        SendMessageW(g_box[i], EM_SETLIMITTEXT, kField[i].multi ? 200000 : 2000, 0);
+        g_box[i] = nullptr;
+        g_shown[i].clear();
+        if (Formatted(i) && g_scratch) g_box[i] = make(MSFTEDIT_CLASS, L"", many | ES_NOOLEDRAGDROP, idField + i);
+        g_rich[i] = g_box[i] != nullptr;
+        if (g_rich[i]) {
+            SendMessageW(g_box[i], EM_EXLIMITTEXT, 0, 200000);
+            RichDefaults(g_box[i]);
+        }
+        if (!g_box[i]) {
+            g_box[i] = make(L"EDIT", L"", kField[i].multi ? many : one, idField + i);
+            SendMessageW(g_box[i], EM_SETLIMITTEXT, kField[i].multi ? 200000 : 2000, 0);
+        }
         if (i == fMedia) g_openMedia = make(L"BUTTON", L"Open folder", BS_OWNERDRAW, idOpenMedia);
         if (i == fKeys) g_showKeys = make(L"BUTTON", L"Show", BS_OWNERDRAW, idShowKeys);
         g_copy[i] = make(L"BUTTON", L"Copy", BS_OWNERDRAW, idCopyField + i);
-        SetWindowSubclass(g_box[i], EditProc, 1, 0);
+        SetWindowSubclass(g_box[i], g_rich[i] ? RichProc : EditProc, 1, 0);
     }
     SetWindowSubclass(g_search, EditProc, 1, 0);
     SetWindowSubclass(g_compare, EditProc, 1, 0);
@@ -1713,6 +2769,7 @@ static void Command(int id) {
             Wipe(t);
             return;
         }
+        if (g_rich[i] && !g_cur.rtf[i].empty() && CopyRich(ToUtf8(g_cur.rtf[i]))) { SetStatus(L"Copied " + wstring(kField[i].label) + L", with formatting."); return; }
         CopyWithStatus(ToCrLf(g_cur.f[i]), wstring(kField[i].label) + L".");
         return;
     }
@@ -1800,6 +2857,48 @@ static LRESULT OnNotify(NMHDR* n, LPARAM l, bool& handled) {
     }
 }
 
+// Remembers where the window is and how big. The size is kept in 96-DPI units.
+static void SavePlace() {
+    WINDOWPLACEMENT p = {};
+    p.length = sizeof p;
+    if (GetWindowPlacement(g_wnd, &p)) {
+        RECT r = p.rcNormalPosition;
+        g_set.maximized = p.showCmd == SW_SHOWMAXIMIZED || (p.showCmd == SW_SHOWMINIMIZED && (p.flags & WPF_RESTORETOMAXIMIZED));
+        if (IsIconic(g_wnd) || IsZoomed(g_wnd)) {           // this rectangle doesn't count a taskbar at the top or left
+            MONITORINFO m = {};
+            m.cbSize = sizeof m;
+            if (GetMonitorInfoW(MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST), &m)) OffsetRect(&r, m.rcWork.left - m.rcMonitor.left, m.rcWork.top - m.rcMonitor.top);
+        } else GetWindowRect(g_wnd, &r);                    // also right when the window is snapped to a side
+        g_set.left = r.left;
+        g_set.top = r.top;
+        g_set.width = MulDiv(r.right - r.left, 96, g_dpi);
+        g_set.height = MulDiv(r.bottom - r.top, 96, g_dpi);
+    }
+    SaveSettings();
+}
+// Keeps a window inside a monitor's work area, in case a screen is gone or smaller than before.
+static RECT FitTo(RECT r, const RECT& area) {
+    const LONG w = std::min(r.right - r.left, area.right - area.left), h = std::min(r.bottom - r.top, area.bottom - area.top);
+    const LONG x = std::max(area.left, std::min(r.left, area.right - w)), y = std::max(area.top, std::min(r.top, area.bottom - h));
+    return { x, y, x + w, y + h };
+}
+static void RestorePlace(HWND wnd) {
+    if (g_set.left == kNoPlace || g_set.top == kNoPlace) return;
+    RECT r = { g_set.left, g_set.top, g_set.left + S(g_set.width), g_set.top + S(g_set.height) };
+    HMONITOR on = MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO m = {};
+    m.cbSize = sizeof m;
+    if (!GetMonitorInfoW(on, &m)) return;
+    SetWindowPos(wnd, nullptr, m.rcWork.left, m.rcWork.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);      // picks up that screen's scaling
+    r.right = r.left + S(g_set.width);
+    r.bottom = r.top + S(g_set.height);
+    // Windows leaves a thin invisible border around a window, so a snapped one may hang over the edge a little.
+    RECT area = m.rcWork;
+    InflateRect(&area, S(8), S(8));
+    r = FitTo(r, area);
+    SetWindowPos(wnd, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
 static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
     case WM_CREATE:
@@ -1865,7 +2964,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (!IsWindowVisible(g_compare))
             for (int i = 0; i < fCount; ++i) {
                 wstring t = kField[i].label;
-                if (i == fSettings && !g_editing && g_haveCur && !g_cur.f[i].empty()) t += L"  (double-click copies a value)";
+                if (i == fSettings && !g_editing && g_haveCur && !g_cur.f[i].empty()) t += L"  (double-click to copy)";
                 RECT at = g_labelAt[i];
                 if (i == fMedia && !g_editing) at.right -= S(100);
                 if (i == fKeys) at.right -= S(62);
@@ -1902,6 +3001,9 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (HIWORD(w) <= 1) Command(LOWORD(w));             // button clicks and accelerators only
         else if (HIWORD(w) == BN_DOUBLECLICKED && (LOWORD(w) == idShowKeys || LOWORD(w) == idTheme)) Command(LOWORD(w));   // two quick clicks
         return 0;
+    case WM_ENDSESSION:
+        if (w) SavePlace();                                 // signing out or shutting down
+        return 0;
     case WM_QUERYENDSESSION:
         return !Dirty();                                    // don't lose an edit when signing out
     case WM_CLOSE: {
@@ -1909,14 +3011,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             int a = Ask(L"Save your changes before closing?", MB_YESNOCANCEL | MB_ICONQUESTION);
             if (a == IDCANCEL || (a == IDYES && !SaveEdit())) return 0;
         }
-        WINDOWPLACEMENT p = {};
-        p.length = sizeof p;
-        if (GetWindowPlacement(h, &p)) {
-            g_set.maximized = p.showCmd == SW_SHOWMAXIMIZED || (p.showCmd == SW_SHOWMINIMIZED && (p.flags & WPF_RESTORETOMAXIMIZED));
-            g_set.width = MulDiv(p.rcNormalPosition.right - p.rcNormalPosition.left, 96, g_dpi);
-            g_set.height = MulDiv(p.rcNormalPosition.bottom - p.rcNormalPosition.top, 96, g_dpi);
-        }
-        SaveSettings();
+        SavePlace();
         DestroyWindow(h);
         return 0;
     }
@@ -1952,7 +3047,7 @@ static HWND OpenWindow(HINSTANCE inst, int show) {
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
     const int w = std::min(S(g_set.width), static_cast<int>(wa.right - wa.left)), h = std::min(S(g_set.height), static_cast<int>(wa.bottom - wa.top));
     HWND wnd = CreateWindowExW(0, c.lpszClassName, kAppName, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, w, h, nullptr, nullptr, inst, nullptr);
-    if (wnd) { ShowWindow(wnd, g_set.maximized ? SW_SHOWMAXIMIZED : show); UpdateWindow(wnd); }
+    if (wnd) { RestorePlace(wnd); ShowWindow(wnd, g_set.maximized ? SW_SHOWMAXIMIZED : show); UpdateWindow(wnd); }
     return wnd;
 }
 
@@ -1981,6 +3076,10 @@ int WINAPI wWinMain(_In_ HINSTANCE inst, _In_opt_ HINSTANCE, _In_ LPWSTR, _In_ i
     HACCEL acc = CreateAcceleratorTableW(keys, ARRAYSIZE(keys));
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN && !(msg.lParam & (1 << 30)) && (SendMessageW(msg.hwnd, WM_GETDLGCODE, 0, 0) & DLGC_BUTTON) && GetParent(msg.hwnd) == wnd) {
+            SendMessageW(msg.hwnd, BM_CLICK, 0, 0);         // Enter presses the button that has the focus
+            continue;
+        }
         if (TranslateAcceleratorW(wnd, acc, &msg) || IsDialogMessageW(wnd, &msg)) continue;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
