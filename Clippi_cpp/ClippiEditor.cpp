@@ -521,7 +521,7 @@ CHARFORMAT2W DefaultCharFormat() {
     cf.dwEffects = CFE_AUTOCOLOR | CFE_AUTOBACKCOLOR;
     cf.yHeight = kDefaultHalfPoints * 10; // twips
     cf.bCharSet = DEFAULT_CHARSET;
-    wcsncpy(cf.szFaceName, kDefaultFace, LF_FACESIZE - 1);
+    wcsncpy_s(cf.szFaceName, kDefaultFace, _TRUNCATE);
     return cf;
 }
 
@@ -798,7 +798,7 @@ bool AskText(const std::wstring& title, const std::wstring& label, std::wstring&
 void ChooseFontForSelection() {
     const CHARFORMAT2W sel = SelectionFormat();
     LOGFONTW lf{};
-    wcsncpy(lf.lfFaceName, sel.szFaceName, LF_FACESIZE - 1);
+    wcsncpy_s(lf.lfFaceName, sel.szFaceName, _TRUNCATE);
     HDC dc = GetDC(g.hwnd);
     lf.lfHeight = -MulDiv(sel.yHeight > 0 ? sel.yHeight : kDefaultHalfPoints * 10, GetDeviceCaps(dc, LOGPIXELSY), 1440);
     ReleaseDC(g.hwnd, dc);
@@ -819,7 +819,7 @@ void ChooseFontForSelection() {
     CHARFORMAT2W n{};
     n.cbSize = sizeof(n);
     n.dwMask = CFM_FACE | CFM_SIZE | CFM_BOLD | CFM_ITALIC | CFM_UNDERLINE | CFM_STRIKEOUT | CFM_COLOR | CFM_CHARSET;
-    wcsncpy(n.szFaceName, lf.lfFaceName, LF_FACESIZE - 1);
+    wcsncpy_s(n.szFaceName, lf.lfFaceName, _TRUNCATE);
     n.bCharSet = lf.lfCharSet;
     n.yHeight = cf.iPointSize * 2; // tenths of a point -> twips
     if (lf.lfWeight >= FW_BOLD) n.dwEffects |= CFE_BOLD;
