@@ -27,6 +27,8 @@
 //                  for Teams, browsers and web mail (optional; Clippi Editor
 //                  no longer writes it, older files may have it).
 //   Line breaks at the end of the text are not copied.
+//   Plain text with more than one line is also copied as HTML, so Teams keeps
+//   the line breaks.
 //
 // "rawText": true  (optional, written by Clippi Editor when needed)
 //   pasteText is copied literally: \n and \t are NOT turned into a line break
@@ -47,6 +49,13 @@
 //                  longest label; wraps into extra columns if the group is
 //                  taller than 80% of the screen. The window is sized for the
 //                  largest group, so it doesn't jump when you switch.
+//   Size           Drag the window's edges to make it larger than that; the
+//                  groups list gets taller and the buttons wider. It can't be
+//                  made smaller than the buttons need. Drag it back to the
+//                  smallest size to have it follow the buttons again.
+//   Position/size  Saved when Clippi exits and restored at the next start, in
+//                  HKCU\Software\ClipBoardButtons\Window. If that place is no
+//                  longer on a screen, the window moves to the nearest one.
 //   Always on top  Checkbox (Alt+T) or System menu. Remembered in
 //                  HKCU\Software\ClipBoardButtons\AlwaysOnTop.
 //   Paste          Switches back to the window you used before Clippi and
@@ -130,7 +139,8 @@ constexpr UINT IDM_TOPMOST      = 0x0010; // system-menu IDs: < 0xF000, multiple
 constexpr UINT IDM_RELOAD       = 0x0020;
 constexpr UINT IDM_ABOUT        = 0x0030;
 
-constexpr DWORD kMainStyle   = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+constexpr DWORD kMainStyle   = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX |
+                               WS_THICKFRAME | WS_CLIPCHILDREN; // resizable, without flicker
 constexpr DWORD kMainExStyle = 0;
 
 // ============================================================================
@@ -259,6 +269,8 @@ std::wstring PrepareText(std::wstring text, bool rawText, const std::wstring& in
         ReplaceAll(text, L"\\t", L"\t");
     }
     text.erase(std::remove(text.begin(), text.end(), L'\r'), text.end());
+    text.erase(std::remove(text.begin(), text.end(), L'\0'), text.end()); // stray NUL saved by Clippi Editor before 1.2.4 on Windows 11
+    std::replace(text.begin(), text.end(), L'\v', L'\n'); // Shift+Enter breaks saved by Clippi Editor before 1.2.3
     ReplaceAll(text, L"\n", L"\r\n");
     return ReplacePlaceholders<std::wstring>(text, kPlaceholder, input, kPlaceholder2, input2);
 }
@@ -279,7 +291,8 @@ std::wstring PrepareText(std::wstring text, bool rawText, const std::wstring& in
 // %XXX% / %YYY% inside it are replaced too (escaped for that format).
 // A clip with %RTF% but no %HTML% gets an HTML version made from the RTF
 // (after %XXX% / %YYY% are filled in), so pictures are stored only once.
-// Without any token, only plain text is copied.
+// Without any token, plain text is copied, plus an HTML version with <br> line
+// breaks if the text has more than one line (for Teams).
 // ============================================================================
 enum class SegKind { Text, Image, Rtf, Html };
 
@@ -376,12 +389,12 @@ std::string RtfEscapeLines(const std::wstring& text) {
     return out;
 }
 
-// Font used when Clippi builds the rich versions itself (for %IMG% clips)
+// Font used when Clippi builds the rich versions itself (%IMG% and multi-line clips)
 constexpr char kRichFontCss[] = "font-family:Calibri,Arial,sans-serif;font-size:11pt";
 constexpr char kRichFontRtf[] = "Calibri";
 constexpr int  kRichFontHalfPoints = 22; // 11 pt
 
-// HTML fragment (UTF-8) for a clip made of text and %IMG% pictures
+// HTML fragment (UTF-8) for a clip made of text and (optionally) %IMG% pictures
 std::string BuildHtmlFragment(const std::vector<PasteSegment>& segs) {
     std::string frag = std::string("<div style=\"") + kRichFontCss + "\">";
     for (const auto& s : segs) {
@@ -480,12 +493,16 @@ bool CopyToClipboard(HWND owner, const std::wstring& text, const std::wstring& i
         while (!t.empty() && (t.back() == L'\r' || t.back() == L'\n')) t.pop_back();
         if (!t.empty()) break;
     }
+    TrimNuls(rtf); // RTF saved on Windows 11 by Clippi Editor before 1.2.4
     rtf  = ReplacePlaceholders<std::string>(rtf,  "%XXX%", RtfEscapeLines(input),  "%YYY%", RtfEscapeLines(input2));
     html = ReplacePlaceholders<std::string>(html, "%XXX%", HtmlEscape(input), "%YYY%", HtmlEscape(input2));
     // No ready-made HTML: make it from the RTF (Teams and browsers don't read RTF)
     if (html.empty() && !rtf.empty()) html = DocToHtml(RtfToDoc(rtf));
     if (rtf.empty() && hasImage)  rtf  = BuildRtfDocument(segs);
-    if (html.empty() && hasImage) html = BuildHtmlFragment(segs);
+    // Plain text with line breaks also gets an HTML version: Teams on Windows 11 can
+    // lose the line breaks of a text-only clipboard. Single-line clips stay text only.
+    const bool multiLine = plain.find(L'\n') != std::wstring::npos;
+    if (html.empty() && (hasImage || multiLine)) html = BuildHtmlFragment(segs);
 
     bool opened = false;
     for (int attempt = 0; attempt < 10 && !opened; ++attempt) {
@@ -592,6 +609,13 @@ struct AppState {
 
     // Button grid geometry, computed by LayoutWindow, used by ShowGroupButtons
     int gridX = 0, gridY = 0, gridBtnW = 0, gridBtnH = 0, gridGap = 0, gridMaxRows = 1;
+    int gridCols = 1, linkW = 0;
+
+    // Window size (client area, in pixels at g.dpi)
+    int minW = 0, minH = 0;            // smallest size that fits every control
+    int clientW = 0, clientH = 0;      // size of the normal (not minimized) window
+    int userW = 0, userH = 0;          // size chosen by the user; 0 = fit the buttons
+    bool inLayout = false;             // true while LayoutWindow itself sizes the window
 
     // "Edit Clips" support
     HWND editButton = nullptr;
@@ -800,8 +824,95 @@ void StepGroup(int delta) {
     SelectGroup(next, GetFocus() != g.groupList);
 }
 
+// Places every control in a client area of the given size, using the grid worked
+// out by LayoutWindow. Extra width goes to the buttons, extra height to the list.
+void PlaceControls(int clientW, int clientH) {
+    clientW = std::max(clientW, g.minW);
+    clientH = std::max(clientH, g.minH);
+
+    const int margin  = Scale(10);
+    const int gap     = g.gridGap;
+    const int btnH    = g.gridBtnH;
+    const int lineH   = Scale(18);             // one line of status text
+    const int statusY = clientH - lineH - Scale(4);
+    const int exitY   = statusY - margin - btnH;
+    const int exitW   = Scale(80);
+    const int editW   = Scale(90);
+    const int pasteW  = Scale(80);
+    const int checkW  = Scale(130);
+
+    // Message buttons are stretched so they fill the full width
+    g.gridBtnW = (clientW - g.gridX - margin - (g.gridCols - 1) * gap) / g.gridCols;
+
+    HDWP dwp = BeginDeferWindowPos(static_cast<int>(g.buttons.size()) + 7);
+    auto place = [&dwp](HWND w, int x, int y, int cx, int cy) {
+        if (dwp) dwp = DeferWindowPos(dwp, w, nullptr, x, y, cx, cy, SWP_NOZORDER | SWP_NOACTIVATE);
+    };
+    place(g.groupList, margin, margin, g.gridX - 2 * margin, exitY - 2 * gap - margin);
+    for (size_t i = 0; i < g.buttons.size(); ++i) {
+        const int col = static_cast<int>(i) / g.gridMaxRows, row = static_cast<int>(i) % g.gridMaxRows;
+        place(g.buttons[i], g.gridX + col * (g.gridBtnW + gap), g.gridY + row * (btnH + gap), g.gridBtnW, btnH);
+    }
+
+    // Bottom row: "Always on top" checkbox (left), then "Paste", "Edit Clips" and "Exit" (right).
+    const int exitX  = clientW - margin - exitW;
+    const int editX  = exitX - gap - editW;
+    const int pasteX = editX - gap - pasteW;
+    place(g.topmostCheck, margin, exitY, checkW, btnH);
+    place(g.pasteButton, pasteX, exitY, pasteW, btnH);
+    place(g.editButton, editX, exitY, editW, btnH);
+    place(g.exitButton, exitX, exitY, exitW, btnH);
+
+    // Status line on the left, "About" link at the right end of the same row
+    place(g.aboutLink, clientW - margin - g.linkW, statusY, g.linkW, lineH);
+    place(g.status, margin, statusY, clientW - 2 * margin - g.linkW - gap, lineH);
+    if (dwp) EndDeferWindowPos(dwp);
+    InvalidateRect(g.status, nullptr, TRUE); // its "..." depends on the width
+}
+
+// Gives the window's client area the size g.clientW x g.clientH.
+void ApplyWindowSize() {
+    RECT rc{ 0, 0, g.clientW, g.clientH };
+    AdjustRectForDpi(rc);
+    const int w = rc.right - rc.left, h = rc.bottom - rc.top;
+    g.inLayout = true; // so WM_SIZE doesn't take this for a size chosen by the user
+    if (IsIconic(g.hwnd) || IsZoomed(g.hwnd)) {
+        // Only change the size the window will have when it is restored
+        WINDOWPLACEMENT wp{};
+        wp.length = sizeof(wp);
+        if (GetWindowPlacement(g.hwnd, &wp)) {
+            wp.rcNormalPosition.right  = wp.rcNormalPosition.left + w;
+            wp.rcNormalPosition.bottom = wp.rcNormalPosition.top + h;
+            wp.showCmd = IsIconic(g.hwnd) ? SW_SHOWMINNOACTIVE : SW_SHOWMAXIMIZED;
+            SetWindowPlacement(g.hwnd, &wp);
+        }
+    } else {
+        SetWindowPos(g.hwnd, nullptr, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    g.inLayout = false;
+
+    if (IsIconic(g.hwnd)) { PlaceControls(g.clientW, g.clientH); return; }
+    RECT client{};
+    GetClientRect(g.hwnd, &client); // Windows may have limited the size
+    if (!IsZoomed(g.hwnd)) { g.clientW = client.right; g.clientH = client.bottom; }
+    PlaceControls(client.right, client.bottom);
+}
+
+// WM_SIZE: the user resized the window (or it was minimized/restored).
+void OnWindowSized(WPARAM how, int w, int h) {
+    if (g.inLayout || g.clientW == 0 || how == SIZE_MINIMIZED) return;
+    if (how == SIZE_RESTORED && (w != g.clientW || h != g.clientH)) {
+        g.clientW = w;
+        g.clientH = h;
+        g.userW = w > g.minW ? w : 0; // smallest size = fit the buttons again
+        g.userH = h > g.minH ? h : 0;
+    }
+    PlaceControls(w, h);
+}
+
 // Sizes the window and places every control. The window is sized for the
-// largest group so it keeps its size when switching groups.
+// largest group so it keeps its size when switching groups, or larger if the
+// user made it larger.
 void LayoutWindow() {
     RebuildGroups();
 
@@ -827,8 +938,7 @@ void LayoutWindow() {
     const int margin  = Scale(10);
     const int gap     = Scale(6);
     const int btnH    = Scale(30);
-    const int lineH   = Scale(18);             // one line of status text
-    const int statusH = lineH + Scale(4);      // status line only
+    const int statusH = Scale(18) + Scale(4);  // one line of status text plus space below
     const int exitW   = Scale(80);
     const int editW   = Scale(90);
     const int pasteW  = Scale(80);
@@ -856,12 +966,10 @@ void LayoutWindow() {
     const int navW = std::max(Scale(120), maxGroupText + Scale(16) + Metric(SM_CXVSCROLL));
     const int gridX = margin + navW + margin;
 
-    // Window width: wide enough for the grid and for the bottom row.
-    // Message buttons are then stretched so they fill the full width.
+    // Smallest width: wide enough for the grid and for the bottom row
     const int labelW  = std::max(Scale(220), maxText + Scale(32));
-    const int clientW = std::max(gridX + cols * labelW + (cols - 1) * gap + margin,
-                                 2 * margin + checkW + gap + pasteW + gap + editW + gap + exitW);
-    const int btnW    = (clientW - gridX - margin - (cols - 1) * gap) / cols;
+    g.minW = std::max(gridX + cols * labelW + (cols - 1) * gap + margin,
+                      2 * margin + checkW + gap + pasteW + gap + editW + gap + exitW);
 
     // Content height: the button grid, or enough to list every group (within limits)
     const int itemH    = static_cast<int>(SendMessageW(g.groupList, LB_GETITEMHEIGHT, 0, 0));
@@ -869,36 +977,99 @@ void LayoutWindow() {
     const int buttonsH = rows > 0 ? rows * (btnH + gap) - gap : 0;
     const int contentH = std::max({ buttonsH, std::min(listNeed, std::max(usableH, buttonsH)), btnH * 3 });
 
-    g.gridX = gridX; g.gridY = margin; g.gridBtnW = btnW; g.gridBtnH = btnH;
-    g.gridGap = gap; g.gridMaxRows = maxRows;
+    g.minH = margin + contentH + 2 * gap + btnH + margin + statusH; // 2 * gap: space below the list
 
-    MoveWindow(g.groupList, margin, margin, navW, contentH, TRUE);
+    g.gridX = gridX; g.gridY = margin; g.gridBtnH = btnH; g.gridGap = gap;
+    g.gridMaxRows = maxRows; g.gridCols = cols; g.linkW = linkSz.cx + Scale(4);
 
-    const int exitY   = margin + contentH + 2 * gap; // extra space below the list
-    const int clientH = exitY + btnH + margin + statusH;
-
-    // Bottom row: "Always on top" checkbox (left), then "Paste", "Edit Clips" and "Exit" (right).
-    const int exitX  = clientW - margin - exitW;
-    const int editX  = exitX - gap - editW;
-    const int pasteX = editX - gap - pasteW;
-    MoveWindow(g.topmostCheck, margin, exitY, checkW, btnH, TRUE);
-    MoveWindow(g.pasteButton, pasteX, exitY, pasteW, btnH, TRUE);
-    MoveWindow(g.editButton, editX, exitY, editW, btnH, TRUE);
-    MoveWindow(g.exitButton, exitX, exitY, exitW, btnH, TRUE);
-
-    const int statusY = clientH - statusH;
-    // Status line on the left, "About" link at the right end of the same row
-    const int linkW = linkSz.cx + Scale(4);
-    MoveWindow(g.aboutLink, clientW - margin - linkW, statusY, linkW, lineH, TRUE);
-    MoveWindow(g.status, margin, statusY, clientW - 2 * margin - linkW - gap, lineH, TRUE);
-
-    RECT rc{ 0, 0, clientW, clientH };
-    AdjustRectForDpi(rc);
-    SetWindowPos(g.hwnd, nullptr, 0, 0, rc.right - rc.left, rc.bottom - rc.top,
-                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    g.clientW = std::max(g.minW, g.userW);
+    g.clientH = std::max(g.minH, g.userH);
+    ApplyWindowSize();
 
     // Keep the focus in the groups list if it's there (e.g. after F5 or a reload)
     ShowGroupButtons(GetFocus() != g.groupList);
+}
+
+// ---- Window position and size (saved on exit, restored at the next start) ----
+
+struct SavedWindow {       // stored as REG_BINARY "Window"
+    RECT rc;               // window rectangle in screen coordinates
+    int  userW, userH;     // g.userW, g.userH
+    int  dpi;              // DPI those sizes are in
+};
+SavedWindow g_saved{};
+bool g_haveSaved = false;  // g_saved holds the last session's window
+
+bool LoadWindowSetting(SavedWindow& sw) {
+    DWORD size = sizeof(sw);
+    if (RegGetValueW(HKEY_CURRENT_USER, kRegKey, L"Window", RRF_RT_REG_BINARY,
+                     nullptr, &sw, &size) != ERROR_SUCCESS || size != sizeof(sw)) return false;
+    // Ignore damaged data
+    auto coord = [](LONG v) { return v > -100000 && v < 100000; };
+    auto length = [](int v) { return v >= 0 && v < 32768; };
+    return coord(sw.rc.left) && coord(sw.rc.top) && coord(sw.rc.right) && coord(sw.rc.bottom) &&
+           sw.rc.right > sw.rc.left && sw.rc.bottom > sw.rc.top &&
+           length(sw.userW) && length(sw.userH) && sw.dpi >= 48 && sw.dpi <= 960;
+}
+
+void SaveWindowSetting() {
+    SavedWindow sw{};
+    if (IsIconic(g.hwnd) || IsZoomed(g.hwnd)) {
+        // Save where the window will be when restored. rcNormalPosition is relative to
+        // the work area, so add the space a taskbar takes at the left or top.
+        WINDOWPLACEMENT wp{};
+        wp.length = sizeof(wp);
+        if (!GetWindowPlacement(g.hwnd, &wp)) return;
+        sw.rc = wp.rcNormalPosition;
+        MONITORINFO mi{ sizeof(mi) };
+        if (GetMonitorInfoW(MonitorFromRect(&sw.rc, MONITOR_DEFAULTTONEAREST), &mi))
+            OffsetRect(&sw.rc, mi.rcWork.left - mi.rcMonitor.left, mi.rcWork.top - mi.rcMonitor.top);
+    } else if (!GetWindowRect(g.hwnd, &sw.rc)) {
+        return;
+    }
+    sw.userW = g.userW;
+    sw.userH = g.userH;
+    sw.dpi   = g.dpi;
+
+    HKEY key = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kRegKey, 0, nullptr, 0, KEY_SET_VALUE,
+                        nullptr, &key, nullptr) == ERROR_SUCCESS) {
+        RegSetValueExW(key, L"Window", 0, REG_BINARY, reinterpret_cast<const BYTE*>(&sw), sizeof(sw));
+        RegCloseKey(key);
+    }
+}
+
+// If part of the restored window is off screen (monitor removed, resolution or
+// scaling changed), fits it into the work area of the nearest monitor.
+void KeepWindowOnScreen() {
+    RECT rc{};
+    GetWindowRect(g.hwnd, &rc);
+    // Windows 10/11 draw no visible frame at the left, right and bottom resize
+    // borders, so a window at the screen's edge extends past it by that much.
+    const int border = Metric(SM_CXSIZEFRAME) + Metric(SM_CXPADDEDBORDER);
+    auto visible = [](LONG x, LONG y) {
+        const POINT pt{ x, y };
+        MONITORINFO mi{ sizeof(mi) };
+        HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONULL);
+        return mon && GetMonitorInfoW(mon, &mi) && PtInRect(&mi.rcWork, pt);
+    };
+    const LONG l = rc.left + border, r = rc.right - border - 1, b = rc.bottom - border - 1;
+    if (visible(l, rc.top) && visible(r, rc.top) && visible(l, b) && visible(r, b)) return;
+
+    MONITORINFO mi{ sizeof(mi) };
+    if (!GetMonitorInfoW(MonitorFromWindow(g.hwnd, MONITOR_DEFAULTTONEAREST), &mi)) return;
+    const RECT& work = mi.rcWork;
+    RECT frame{};
+    AdjustRectForDpi(frame);
+    g.userW = std::min(g.userW, static_cast<int>((work.right - work.left) - (frame.right - frame.left)));
+    g.userH = std::min(g.userH, static_cast<int>((work.bottom - work.top) - (frame.bottom - frame.top)));
+    LayoutWindow();
+
+    GetWindowRect(g.hwnd, &rc);
+    const LONG w = rc.right - rc.left, h = rc.bottom - rc.top;
+    const LONG x = std::max(work.left - border, std::min(rc.left, work.right + border - w));
+    const LONG y = std::max(work.top, std::min(rc.top, work.bottom + border - h));
+    SetWindowPos(g.hwnd, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
 // Last-write time and size of a file; false if the file can't be read.
@@ -1298,6 +1469,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         AppendMenuW(sys, MF_STRING, IDM_RELOAD, L"&Reload Buttons\tF5");
         AppendMenuW(sys, MF_STRING, IDM_ABOUT, L"&About Clippi...");
 
+        if (g_haveSaved) { // last session's size, at this monitor's scale
+            g.userW = MulDiv(g_saved.userW, g.dpi, g_saved.dpi);
+            g.userH = MulDiv(g_saved.userH, g.dpi, g_saved.dpi);
+        }
         ReloadDefinitions();
         SetTopmost(LoadTopmostSetting()); // restore last session's choice
         return 0;
@@ -1348,11 +1523,26 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return TRUE;
         }
         break;
+    case WM_SIZE:
+        OnWindowSized(wp, LOWORD(lp), HIWORD(lp));
+        return 0;
+    case WM_GETMINMAXINFO:
+        if (g.minW > 0) { // don't let the window get too small for its controls
+            RECT rc{ 0, 0, g.minW, g.minH };
+            AdjustRectForDpi(rc);
+            auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
+            mmi->ptMinTrackSize.x = rc.right - rc.left;
+            mmi->ptMinTrackSize.y = rc.bottom - rc.top;
+        }
+        return 0;
     case WM_DPICHANGED: {
         // Moved to a monitor with a different scale: new fonts, then re-layout
         // (LayoutWindow sizes the window itself; use the suggested position).
         HFONT oldFont = g.font, oldLink = g.linkFont;
+        const int oldDpi = g.dpi;
         g.dpi = HIWORD(wp);
+        g.userW = MulDiv(g.userW, g.dpi, oldDpi); // same size at the new scale
+        g.userH = MulDiv(g.userH, g.dpi, oldDpi);
         CreateFonts();
         const RECT* suggested = reinterpret_cast<const RECT*>(lp);
         SetWindowPos(hwnd, nullptr, suggested->left, suggested->top, 0, 0,
@@ -1375,7 +1565,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (FileChangedSinceLoad() && ReloadDefinitions())
             SetStatus(L"Clips updated: " + std::to_wstring(g.defs.size()) + L" buttons loaded.");
         return 0;
+    case WM_ENDSESSION: // signing out or shutting down: WM_DESTROY won't come
+        if (wp) SaveWindowSetting();
+        return 0;
     case WM_DESTROY:
+        SaveWindowSetting();
         if (g.foregroundHook) UnhookWinEvent(g.foregroundHook);
         StopWatchingEditor();
         PostQuitMessage(0);
@@ -1416,10 +1610,18 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     wc.lpszClassName = kWndClass;
     if (!RegisterClassExW(&wc)) return 1;
 
+    // Created where it was last time, so it starts with that monitor's DPI.
+    // WM_CREATE then sets the final size.
+    g_haveSaved = LoadWindowSetting(g_saved);
+    const RECT& last = g_saved.rc;
     HWND hwnd = CreateWindowExW(kMainExStyle, kWndClass, kAppTitle, kMainStyle,
-                                CW_USEDEFAULT, CW_USEDEFAULT, Scale(260), Scale(200),
+                                g_haveSaved ? last.left : CW_USEDEFAULT,
+                                g_haveSaved ? last.top : CW_USEDEFAULT,
+                                g_haveSaved ? last.right - last.left : Scale(260),
+                                g_haveSaved ? last.bottom - last.top : Scale(200),
                                 nullptr, nullptr, hInstance, nullptr);
     if (!hwnd) return 1;
+    if (g_haveSaved) KeepWindowOnScreen();
     ShowWindow(hwnd, nCmdShow);
     UpdateWindow(hwnd);
 

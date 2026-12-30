@@ -281,7 +281,11 @@ Clip ClipFromJson(const JsonValue& obj) {
     c.group   = GetJsonString(obj, L"group");
     c.prompt  = GetJsonString(obj, L"inputBoxTitle");
     c.prompt2 = GetJsonString(obj, L"inputBoxTitle2");
-    const std::wstring raw = GetJsonString(obj, L"pasteText");
+    std::wstring raw = GetJsonString(obj, L"pasteText");
+    // On Windows 11, versions before 1.2.4 saved a stray NUL and stored plain text as
+    // "formatted". Such clips are repaired here and written clean at the next save.
+    const bool hadNul = raw.find(L'\0') != std::wstring::npos;
+    if (hadNul) raw.erase(std::remove(raw.begin(), raw.end(), L'\0'), raw.end());
     const bool literal = GetJsonBool(obj, L"rawText");
 
     enum class Tok { Img, Rtf, Html };
@@ -331,8 +335,10 @@ Clip ClipFromJson(const JsonValue& obj) {
     }
 
     if (!rtf.empty()) {
-        c.rich = true;
-        c.rtf = rtf;
+        TrimNuls(rtf);
+        c.rich = !(hadNul && html.empty() && IsPlainDoc(RtfToDoc(rtf)));
+        if (c.rich) c.rtf = rtf;
+        if (hadNul) c.contentEdited = true;
     } else if (!html.empty()) {
         Doc d = HtmlToDoc(html);
         c.rich = true;
@@ -474,6 +480,7 @@ std::string BoxRtf() {
     es.dwCookie = reinterpret_cast<DWORD_PTR>(&rtf);
     es.pfnCallback = StreamOutCallback;
     SendMessageW(g.box, EM_STREAMOUT, SF_RTF, reinterpret_cast<LPARAM>(&es));
+    TrimNuls(rtf);
     return rtf;
 }
 
@@ -490,7 +497,8 @@ std::wstring BoxPlainText() {
     const LRESULT got = SendMessageW(g.box, EM_GETTEXTEX, reinterpret_cast<WPARAM>(&gt), reinterpret_cast<LPARAM>(&s[0]));
     s.resize(static_cast<size_t>(std::max<LRESULT>(got, 0)));
     s.erase(std::remove(s.begin(), s.end(), L'\xFFFC'), s.end()); // embedded objects
-    return s;
+    std::replace(s.begin(), s.end(), L'\v', L'\n'); // Shift+Enter: Rich Edit returns a vertical tab
+    return LfToCrlf(s);
 }
 
 // Replaces the whole box (selection = false) or the selection with RTF

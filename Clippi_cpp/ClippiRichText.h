@@ -663,11 +663,17 @@ inline std::string DocToHtml(const Doc& d) {
         if (para.spaceBefore) style += L"margin-top:" + CssPt(para.spaceBefore) + L";";
         if (para.spaceAfter) style += L"margin-bottom:" + CssPt(para.spaceAfter) + L";";
         if (para.indent) style += L"margin-left:" + CssPt(para.indent) + L";";
-        h += style.empty() ? L"<div>" : L"<div style=\"" + style + L"\">";
         bool any = false;
-        h += HtmlRuns(para.runs, 0, para.runs.size(), any);
-        if (!any) h += L"<br>";
-        h += L"</div>";
+        const std::wstring inner = HtmlRuns(para.runs, 0, para.runs.size(), any);
+        if (any) {
+            h += (style.empty() ? std::wstring(L"<div>") : L"<div style=\"" + style + L"\">") + inner + L"</div>";
+        } else {
+            // Blank line: Teams drops an empty <div> (even with a <br> in it) but keeps
+            // a <p>. margin:0 stops Outlook and browsers from adding space around it.
+            h += L"<p style=\"margin:0;" + style + L"\">&nbsp;</p>";
+            for (size_t i = 1; i < para.runs.size(); ++i) // more than one Shift+Enter break
+                if (para.runs[i].kind == RunKind::Break) h += L"<p style=\"margin:0\">&nbsp;</p>";
+        }
     }
     if (inTable) h += L"</table>";
     return ToUtf8(h + L"</div>");
@@ -758,6 +764,11 @@ inline bool PictToRun(const RtfPict& p, Run& run) {
     run.w = w;
     run.h = h;
     return ok;
+}
+
+// Rich Edit on Windows 11 ends its RTF with a NUL character, which is not part of the text
+inline void TrimNuls(std::string& s) {
+    while (!s.empty() && s.back() == '\0') s.pop_back();
 }
 
 // Reads the RTF that Rich Edit, Word and Outlook write: text, character
@@ -1076,7 +1087,7 @@ inline Doc RtfToDoc(const std::string& rtf) {
             }
             continue;
         }
-        if (c == '\r' || c == '\n') { ++i; continue; }
+        if (c == '\r' || c == '\n' || c == '\0') { ++i; continue; } // not text in RTF
         if (cur.dest == DPict) {
             const int v = HexVal(c);
             if (v >= 0) {
