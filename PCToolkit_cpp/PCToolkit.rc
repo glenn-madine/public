@@ -1,0 +1,66 @@
+#include <winresrc.h>
+#include "resource.h"
+#include "version.h"
+
+IDI_APP     ICON "PCToolkit.ico"
+IDI_READY   ICON "ready.ico"
+IDI_STAGE   ICON "stage.ico"
+IDI_DOCTOR  ICON "doctor.ico"
+IDI_LOGS    ICON "logs.ico"
+IDI_FOLDERS ICON "folders.ico"
+IDI_MEDIA   ICON "media.ico"
+IDI_INSPECT ICON "inspector.ico"
+1 RT_MANIFEST "PCToolkit.manifest"
+
+IDD_CLEAN DIALOGEX 0, 0, 420, 230
+STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Clean up"
+FONT 9, "Segoe UI", 400, 0, 1
+BEGIN
+  LTEXT         "", IDC_NOTE, 10, 8, 400, 18, SS_NOPREFIX
+  LISTBOX       IDC_ITEMS, 10, 28, 400, 172, LBS_EXTENDEDSEL | LBS_USETABSTOPS | LBS_NOINTEGRALHEIGHT | WS_VSCROLL | WS_HSCROLL | WS_TABSTOP
+  PUSHBUTTON    "Select all", IDC_ALL, 10, 208, 60, 14
+  PUSHBUTTON    "Take off this list", IDC_FORGET, 74, 208, 80, 14
+  DEFPUSHBUTTON "Delete from the PCs...", IDOK, 262, 208, 90, 14
+  PUSHBUTTON    "Close", IDCANCEL, 356, 208, 54, 14
+END
+
+IDD_MEDIA DIALOGEX 0, 0, 340, 104
+STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+FONT 9, "Segoe UI", 400, 0, 1
+BEGIN
+  LTEXT         "&Description", -1, 10, 13, 54, 10
+  EDITTEXT      IDC_NAME, 66, 11, 264, 14, ES_AUTOHSCROLL
+  LTEXT         "&Location", -1, 10, 33, 54, 10
+  EDITTEXT      IDC_PLACE, 66, 31, 264, 14, ES_AUTOHSCROLL
+  LTEXT         "A share (\\\\server\\folder) or a web address", -1, 66, 48, 264, 10
+  LTEXT         "", IDC_WRONG, 10, 62, 320, 18, SS_NOPREFIX
+  CONTROL       "", IDOK, "BUTTON", BS_OWNERDRAW | WS_TABSTOP, 218, 83, 54, 15
+  CONTROL       "Cancel", IDCANCEL, "BUTTON", BS_OWNERDRAW | WS_TABSTOP, 276, 83, 54, 15
+END
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION APP_VERSION_RC
+ PRODUCTVERSION APP_VERSION_RC
+ FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904b0"
+    BEGIN
+      VALUE "CompanyName", APP_AUTHOR
+      VALUE "FileDescription", APP_NAME
+      VALUE "FileVersion", APP_VERSION
+      VALUE "InternalName", "PCToolkit"
+      VALUE "OriginalFilename", "PCToolkit.exe"
+      VALUE "ProductName", APP_NAME
+      VALUE "ProductVersion", APP_VERSION
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END
